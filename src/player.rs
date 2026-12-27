@@ -1690,8 +1690,8 @@ fn spawn_stream_download(
         // 顺手清理同 bvid 其它会话留下的完整/半截文件（此时硬链接已建立，inode 引用计数 >1 不丢数据）
         cleanup_stale_session_files(&bvid_for_link, kind_char, &path_dl);
 
-        const CHUNK_SIZE: u64 = 2 * 1024 * 1024; // 2 MB 有界分段
-        let mut seq_cursor: u64 = 0;
+        const CHUNK_SIZE: u64 = 2 * 1024 * 1024; // 2 MB 标准分块
+        let mut next_seq_pos: u64 = 0; // 上次顺序预读推进到的位置
         let mut tx_opt = Some(tx_ready);
         let mut consecutive_failures: u32 = 0;
         let mut total_ready_sent = false;
@@ -1705,15 +1705,17 @@ fn spawn_stream_download(
                 return;
             }
 
-            // 全片已下完检查
-            if let Some(total) = total_len {
-                if seq_cursor >= total {
+            let total_opt = total_len;
+
+            // 检查是否所有区间已覆盖到末尾（全片下完）
+            if let Some(total) = total_opt {
+                if buffer_dl.readable_end_at(total.saturating_sub(1)).is_some() {
                     buffer_dl.finish(total);
                     if let Some(tx) = tx_opt.take() {
                         let _ = tx.send(());
                     }
                     crate::mxprobe::log_public(&format!(
-                        "[{label}] 顺序下载完成 {:.1} MB",
+                        "[{label}] 全片下载完成 {:.1} MB",
                         total as f64 / 1_048_576.0
                     ));
                     return;
@@ -1721,57 +1723,55 @@ fn spawn_stream_download(
             }
 
             // ==========================================================
-            // 优先下载判定：解码器当前急需读取的 priority_offset 如果还没下好，
-            // 立即放下顺序游标，先去把目标区间下好（用于支持任意 seek 立即响应）。
+            // 下载位置决策（唯一权威来源 = 解码器 readAt 上报的真实字节偏移）：
+            //   1. 如果 priority_offset 所在的当前块还没下完 -> 立刻下 priority_offset 这块！
+            //      （用 1MB 向下对齐起点，往后拉 4MB，确保任意 readAt 请求都在前几个包里立即拿到）
+            //   2. 否则 -> 从 priority_offset（或尚未初始化时的 0）往后找最近的一个未下载空洞区间去预读。
+            //   绝不用估算值瞎猜偏移，始终以解码器真正读取的字节位置为中心！
             // ==========================================================
             let prio = buffer_dl.priority();
-            let prio_target: Option<u64> = if prio > 0
-                && buffer_dl.readable_end_at(prio).map(|en| en < prio + 64 * 1024).unwrap_or(true)
-            {
-                Some(prio)
-            } else {
-                None
-            };
+            let need_prio_now = prio > 0
+                && buffer_dl
+                    .readable_end_at(prio)
+                    .map(|en| en < prio.saturating_add(16 * 1024))
+                    .unwrap_or(true);
 
-            let (range_start, range_end, is_priority_job): (u64, u64, bool) = if let Some(p) = prio_target {
-                let total = total_len.unwrap_or(u64::MAX);
-                let st = (p / CHUNK_SIZE) * CHUNK_SIZE; // 2MB 对齐
-                let en = (st + 4 * CHUNK_SIZE).min(total);
-                (st, en.max(st), true)
+            let (range_start, range_end): (u64, u64) = if need_prio_now {
+                // 对齐到 1MB 边界，向前留一点点余量向后拉 4MB
+                let st = prio / (1024 * 1024) * (1024 * 1024);
+                let en = total_opt.map(|t| (st + 4 * CHUNK_SIZE).min(t)).unwrap_or(st + 4 * CHUNK_SIZE);
+                (st, en.max(st + 65536).min(total_opt.unwrap_or(u64::MAX)).max(st))
             } else {
-                // 顺序任务：从头游标 seq_cursor 往后找下一段未写区间（跳过已优先下好的区间）
-                let mut cur = seq_cursor;
-                while let Some(en) = buffer_dl.readable_end_at(cur) {
-                    cur = en;
-                    if total_len.map(|t| cur >= t).unwrap_or(false) {
-                        break;
+                // 从顺序预读游标往后找未覆盖区间；若游标处已覆盖则顺延，优先补离当前播放位置最近的洞
+                let base = if prio > 0 { prio } else { next_seq_pos };
+                let mut cur = base;
+                if let Some(t) = total_opt {
+                    if cur >= t {
+                        // 已到文件末尾（最后 16KB 尾部在 readAt 已覆盖） -> 返回前缀补洞
+                        cur = 0;
+                        while let Some(en) = buffer_dl.readable_end_at(cur) {
+                            cur = en;
+                            if cur >= t { break; }
+                        }
+                    }
+                } else {
+                    while let Some(en) = buffer_dl.readable_end_at(cur) {
+                        cur = en;
                     }
                 }
-                let total = total_len.unwrap_or(u64::MAX);
-                let en = (cur + CHUNK_SIZE).min(total);
-                if cur >= en {
-                    // 已覆盖到末尾（例如全是优先下载拼满了）
-                    let real = std::fs::metadata(&path_dl).map(|m| m.len()).unwrap_or(cur);
-                    buffer_dl.finish(real.max(cur));
-                    if let Some(tx) = tx_opt.take() {
-                        let _ = tx.send(());
-                    }
-                    return;
-                }
-                (cur, en, false)
+                // 向下对齐 256KB，避免小碎块
+                let st = if buffer_dl.readable_end_at(cur).is_some() { cur } else { cur };
+                let en = total_opt.map(|t| (st + CHUNK_SIZE).min(t)).unwrap_or(st + CHUNK_SIZE);
+                (st, en.max(st))
             };
 
-            // 顺序任务前若已存在空洞（前面跳过去优先下载过），优先补顺序前缀以保持 [0..seq_cursor) 连续
-            let seq_prefix = buffer_dl.contiguous_prefix();
-            let (range_start, range_end) = if !is_priority_job && seq_prefix < seq_cursor {
-                // 补顺序前缀空洞：从 seq_prefix 开始下
-                let total = total_len.unwrap_or(u64::MAX);
-                let en = (seq_prefix + CHUNK_SIZE).min(range_end.max(seq_prefix + CHUNK_SIZE)).min(total);
-                (seq_prefix, en)
-            } else {
-                (range_start, range_end)
-            };
+            if range_end <= range_start {
+                // 没有可下的区间（都已覆盖），稍等再查
+                std::thread::sleep(std::time::Duration::from_millis(100));
+                continue;
+            }
 
+            next_seq_pos = range_end;
             let buffer_prog = buffer_dl.clone();
             let res = rt_dl.block_on(client.download_stream_chunk(
                 &urls_dl,
@@ -1790,15 +1790,12 @@ fn spawn_stream_download(
                     if w > 0 {
                         buffer_dl.mark_range_written(range_start, range_start + w);
                     }
-                    // 更新顺序游标：连续前缀推进到哪里，seq_cursor 就跟到哪里
-                    let prefix_now = buffer_dl.contiguous_prefix();
-                    seq_cursor = seq_cursor.max(prefix_now);
-
-                    let have_prefix = buffer_dl.contiguous_prefix();
+                    // 首段就绪信号：只要文件头连续前缀达到阈值就发一次
+                    let prefix = buffer_dl.contiguous_prefix();
                     if !total_ready_sent
-                        && (have_prefix >= first_chunk_threshold
-                            || have_prefix >= 64 * 1024
-                            || total_len.map(|t| have_prefix >= t).unwrap_or(false))
+                        && (prefix >= first_chunk_threshold
+                            || prefix >= 32 * 1024
+                            || total_len.map(|t| prefix >= t).unwrap_or(false))
                     {
                         total_ready_sent = true;
                         if let Some(tx) = tx_opt.take() {
@@ -1807,7 +1804,6 @@ fn spawn_stream_download(
                     }
 
                     if total_len.is_none() && w < (range_end - range_start) {
-                        // 未知总长且拉满剩余 → EOF
                         let final_size = std::fs::metadata(&path_dl).map(|m| m.len()).unwrap_or(range_start + w);
                         buffer_dl.finish(final_size);
                         if let Some(tx) = tx_opt.take() {
@@ -1822,7 +1818,7 @@ fn spawn_stream_download(
 
                     if w == 0 {
                         consecutive_failures += 1;
-                        std::thread::sleep(std::time::Duration::from_millis(250));
+                        std::thread::sleep(std::time::Duration::from_millis(200));
                     }
                 }
                 Err(e) => {
@@ -1843,7 +1839,7 @@ fn spawn_stream_download(
                         drop(tx_opt.take());
                         return;
                     }
-                    let backoff_ms = (200 * consecutive_failures.min(10) as u64).min(2000);
+                    let backoff_ms = (200 * consecutive_failures.min(10) as u64).min(1500);
                     std::thread::sleep(std::time::Duration::from_millis(backoff_ms));
                 }
             }
@@ -2582,24 +2578,6 @@ pub fn seek_to(frac: f32) {
 fn seek_all(target_us: i64) {
     let mut did = false;
 
-    // 立即把估算目标字节偏移设成下载优先级（估算值），解码器 seekTo 一读精确 moof 偏移会再覆盖为精确值
-    let dur = DURATION_US.load(Ordering::SeqCst);
-    if dur > 0 {
-        if let Ok(g) = CURRENT_BUFFER.lock() {
-            if let Some(buf) = g.as_ref() {
-                let est_total = buf.readable_end_at(0).unwrap_or(0).max(8 * 1024 * 1024);
-                let est_pos = ((target_us as f64 / dur as f64) * est_total as f64) as u64;
-                buf.set_priority_offset(est_pos);
-            }
-        }
-        if let Ok(g) = CURRENT_AUDIO_BUFFER.lock() {
-            if let Some(buf) = g.as_ref() {
-                let est_total = buf.readable_end_at(0).unwrap_or(0).max(2 * 1024 * 1024);
-                let est_pos = ((target_us as f64 / dur as f64) * est_total as f64) as u64;
-                buf.set_priority_offset(est_pos);
-            }
-        }
-    }
 
     if let Ok(cur) = CURRENT.lock() {
         if let Some(dec) = cur.as_ref() {

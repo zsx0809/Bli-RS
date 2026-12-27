@@ -222,30 +222,32 @@ impl SharedBuffer {
         false
     }
 
-    fn wait_for_span(&self, offset: u64, size: usize, stop_flag: Option<&AtomicBool>) -> (bool, bool) {
+    /// 返回 (是否区间就绪, 是否真EOF, 是否取消或硬失败)
+    fn wait_for_span(&self, offset: u64, size: usize, stop_flag: Option<&AtomicBool>) -> (bool, bool, bool) {
         let mut s = match self.inner.lock() {
             Ok(g) => g,
             Err(e) => e.into_inner(),
         };
         let mut last_progress_bytes = total_downloaded_bytes(&s);
         let mut last_progress_at = Instant::now();
+        let mut last_log_at = Instant::now() - Duration::from_secs(5);
 
         loop {
             if s.stopped || stop_flag.map(|f| f.load(Ordering::Relaxed)).unwrap_or(false) {
-                return (false, true);
+                return (false, false, true);
             }
             if s.failed {
-                return (false, true);
+                return (false, false, true);
             }
 
             // 区间已完全就绪 → 立即返回
             if Self::has_span(&s, offset, size) {
-                return (true, false);
+                return (true, false, false);
             }
 
             // 全片已下载完成，请求区间超出末尾 → 真实 EOF
             if s.finished {
-                return (false, true);
+                return (false, true, false);
             }
 
             let done_bytes = total_downloaded_bytes(&s);
@@ -253,11 +255,20 @@ impl SharedBuffer {
                 last_progress_bytes = done_bytes;
                 last_progress_at = Instant::now();
             }
-            if last_progress_at.elapsed() > Duration::from_secs(45) {
+            // 注意：绝不因为超时而提前返回！
+            // AOSP fragmentedRead 把 readAt < size 一律视为 EOF / IO 错误，一旦返回错值，
+            // 提取器内部游标状态被破坏就永远卡死或提前连播。只要下载线程还在推进或网络还没彻底失败，
+            // 就在这里等它把这一段字节送来。每 5 秒打一条日志便于诊断下载器状态。
+            if last_progress_at.elapsed() >= Duration::from_secs(5)
+                && last_log_at.elapsed() >= Duration::from_secs(5)
+            {
+                last_log_at = Instant::now();
                 crate::mxprobe::log_public(&format!(
-                    "[StreamSource] offset={offset} size={size} 等待超过 45s 无数据增长，放弃"
+                    "[StreamSource] readAt 等待数据 off={offset} size={size}（已等 {}s，priority={}, prefix={}）",
+                    last_progress_at.elapsed().as_secs(),
+                    self.priority(),
+                    self.contiguous_prefix()
                 ));
-                return (false, true);
             }
 
             let (guard, _) = match self.cv.wait_timeout(s, Duration::from_millis(200)) {
@@ -320,59 +331,64 @@ unsafe extern "C" fn ds_read_at(
         ctx.buf.set_priority_offset(off);
     }
 
-    let (ready, _end_or_err) = ctx.buf.wait_for_span(off, size, ctx.stop_flag.as_deref());
+    let (ready, true_eof, cancelled) =
+        ctx.buf.wait_for_span(off, size, ctx.stop_flag.as_deref());
 
-    if !ready {
-        // 检查是否到了真实 EOF（文件已完成且偏移已在已下载区间内）
+    let path = match ctx.buf.inner.lock() {
+        Ok(s) => s.path.clone(),
+        Err(e) => e.into_inner().path.clone(),
+    };
+
+    if ready {
+        let Some(file) = ctx.buf.get_reader(&path) else {
+            return -1;
+        };
+        let slice = std::slice::from_raw_parts_mut(buffer as *mut u8, size);
+        let mut got = 0usize;
+        while got < size {
+            match file.read_at(&mut slice[got..], off + got as u64) {
+                Ok(0) => break,
+                Ok(n) => got += n,
+                Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => break,
+            }
+        }
+        return if got > 0 { got as isize } else { -1 };
+    }
+
+    if true_eof {
+        // 全片确实已下载完成（finished=true）：区间内若还有剩余字节就返回剩余字节，否则返回 0（真 EOF）
         if let Some(en) = ctx.buf.readable_end_at(off) {
-            if ctx.buf.is_finished() {
-                if off >= en {
-                    return 0; // 真 EOF
-                }
+            if off < en {
                 let to_read = ((en - off) as usize).min(size);
-                let path = match ctx.buf.inner.lock() {
-                    Ok(s) => s.path.clone(),
-                    Err(e) => e.into_inner().path.clone(),
-                };
-                if let Some(f) = ctx.buf.get_reader(&path) {
+                if let Some(file) = ctx.buf.get_reader(&path) {
                     let slice = std::slice::from_raw_parts_mut(buffer as *mut u8, to_read);
-                    if let Ok(n) = f.read_at(slice, off) {
+                    if let Ok(n) = file.read_at(slice, off) {
                         if n > 0 {
                             return n as isize;
                         }
                     }
                 }
             }
+        } else if off == 0 && size > 0 {
+            // 极小空文件兜底
+            return 0;
         }
-        // 取消或失败返回 0 让解码器停止并报取消，而不是无限阻塞（若只是非致命短读由上层重试）
+        // 检查 off 是否刚好等于 known_total（文件最末尾 EOF 探测）
+        let is_at_total = {
+            let s = ctx.buf.inner.lock().unwrap_or_else(|e| e.into_inner());
+            s.known_total.map(|t| off >= t).unwrap_or(false) && s.finished
+        };
+        let _ = is_at_total;
         return 0;
     }
 
-    // 已确认 [off, off+size) 全部落盘
-    let path = match ctx.buf.inner.lock() {
-        Ok(s) => s.path.clone(),
-        Err(e) => e.into_inner().path.clone(),
-    };
-    let Some(file) = ctx.buf.get_reader(&path) else {
-        return -1;
-    };
-    let slice = std::slice::from_raw_parts_mut(buffer as *mut u8, size);
-    let mut got = 0usize;
-    while got < size {
-        match file.read_at(&mut slice[got..], off + got as u64) {
-            Ok(0) => break,
-            Ok(n) => got += n,
-            Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(_) => break,
-        }
+    // 非真 EOF（取消/失败/超时）：返回 -1 表示本次读出错。视频/音频解码循环已改为遇到 -1 时
+    // 只要 !is_finished() 就不发送 EOS，而是 sleep 后重试同一 sample，不会把解析器永久毒化成 EOF！
+    if cancelled {
+        return 0;
     }
-    if got == size {
-        got as isize
-    } else if got > 0 {
-        got as isize
-    } else {
-        -1
-    }
+    -1
 }
 
 unsafe extern "C" fn ds_get_size(userdata: *mut std::ffi::c_void) -> isize {
