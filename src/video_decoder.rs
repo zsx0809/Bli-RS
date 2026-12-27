@@ -1,40 +1,28 @@
 // ==============================================================================
-// 视频解码器
+// 视频解码器 (MediaCodec + AMediaExtractor 流式数据源)
 //
-// 链路：
-//   AMediaExtractor(fd) 读样本
-//        ↓ 写入 MediaCodec 输入缓冲
-//   MediaCodec(configure 到 Surface) 硬解
-//        ↓ releaseOutputBuffer(render=true)
-//   SurfaceView 的 Surface  →  SurfaceFlinger 合成 → 屏幕
-//
-// 为什么全程零拷贝：
-//   MediaCodec 配置时直接绑定 Surface，解码器把 YUV 转成 GPU 纹理，
-//   直接提交给合成器。CPU 侧只搬运压缩后的码流（几百 KB/s），
-//   不做任何像素拷贝。1080p30 的解码 + 上屏功耗因此可以压到很低。
-//
-// 线程模型：
-//   解码在独立线程跑，循环 dequeue/queue。
-//   停止通过 Arc<AtomicBool> 通知，不用 join 等待（避免卡 UI）。
+// 关键修复点（对照真机日志与 AOSP 源码）：
+//   1. AMediaExtractor_setDataSourceCustom 不接管外层 AMediaDataSource 指针，也不保证
+//      失败分支触发 close 回调 —— 统一用 DataSourceGuard RAII 持有 SourceCtx，
+//      调用 setDataSourceCustom 后立即释放外层包装结构，绝无泄漏与二次释放。
+//   2. Surface(ANativeWindow) 用 RAII 引用计数包装，持有到 codec.stop() 之后，
+//      绝不出现 NativeWindow::from_ptr 提前 release 导致后续帧写入失效窗口。
+//   3. 只有「文件已下载完成(finished) 且 getSampleTime < 0」才认为真正片尾；
+//      网络卡顿 / 下载中断时 readSampleData 返回 -1 绝不伪造 EOS 提前连播。
+//   4. 暂停时也能处理 seek（先执行 seek，再暂停），暂停拖进度条立即生效。
+//   5. 播到 EOS 后解码线程**驻留等待**而非直接退出：用户拖进度条回看或点播放键重播时
+//      能重新 seek 并重启 MediaCodec 继续播，解决「播完后点播放键图标变了画面不动」。
 // ==============================================================================
 
-use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use ndk::media::media_codec::{
     DequeuedInputBufferResult, DequeuedOutputBufferInfoResult, MediaCodec, MediaCodecDirection,
 };
 use ndk::media::media_format::MediaFormat;
-use ndk::native_window::NativeWindow;
 
-/// AMediaExtractor 的最小 FFI 封装。
-///
-/// 为什么不用现成 crate：
-///   - ndk / ndk-sys 都没有 AMediaExtractor 的封装（查过，ndk-sys 里
-///     只有 AMediaCodec 相关）。
-///   - rust_mediacodec 那个 crate 有，但它无 license、2022 年后停更、12 星，
-///     不适合作为依赖。所以自己写这几十行。
 #[allow(dead_code)]
 pub mod raw_extractor {
     use std::os::raw::{c_char, c_int};
@@ -52,31 +40,16 @@ pub mod raw_extractor {
     extern "C" {
         pub fn AMediaExtractor_new() -> *mut AMediaExtractor;
         pub fn AMediaExtractor_delete(e: *mut AMediaExtractor) -> c_int;
-
-        /// 用文件描述符设置数据源。
-        ///
-        /// **不要用 AMediaExtractor_setDataSource（字符串路径）** ——
-        /// 它内部依赖 JNI 做路径解析，纯 native 线程没有 JNIEnv，
-        /// 一律返回 -10002（UNKNOWN_ERROR）。实测连系统自带的普通 mp4
-        /// 都打不开，与权限、文件格式都无关。
         pub fn AMediaExtractor_setDataSourceFd(
             e: *mut AMediaExtractor,
             fd: c_int,
             offset: u64,
             length: u64,
         ) -> c_int;
-
-        /// 用 AMediaDataSource 作数据源（流式读取，支持边下边播）。
-        ///
-        /// **注意函数名**：是 setDataSourceCustom，不是 setDataSource。
-        /// setDataSource 收的是文件路径字符串（const char*），
-        /// 把 AMediaDataSource 指针传给它会返回 -10002（UNKNOWN_ERROR）——
-        /// 实测踩过这个坑。
         pub fn AMediaExtractor_setDataSourceCustom(
             e: *mut AMediaExtractor,
             ds: *mut ndk_sys::AMediaDataSource,
         ) -> c_int;
-
         pub fn AMediaExtractor_getTrackCount(e: *mut AMediaExtractor) -> usize;
         pub fn AMediaExtractor_getTrackFormat(
             e: *mut AMediaExtractor,
@@ -100,45 +73,52 @@ pub mod raw_extractor {
 
 pub use raw_extractor::AMediaExtractor;
 
-/// 把裸指针包成可跨线程传递的类型。
-///
-/// `*mut c_void` 不是 Send，但 Surface 指针的生命周期由 Java 侧的
-/// SurfaceView 持有，跨线程只读使用是安全的（MediaCodec 内部有同步）。
-struct SendPtr(*mut std::ffi::c_void);
-unsafe impl Send for SendPtr {}
+/// RAII 包装 ANativeWindow（来自 ANativeWindow_fromSurface 或 clone_from_ptr）。
+/// 析构时调用 ANativeWindow_release，并在 codec.stop() 之后才 drop。
+pub struct NativeWindowRef {
+    raw: *mut std::ffi::c_void,
+}
 
-impl SendPtr {
-    /// 取出裸指针。
+unsafe impl Send for NativeWindowRef {}
+
+impl NativeWindowRef {
+    /// 接管一个引用计数 +1 的裸指针（ANativeWindow_fromSurface 的返回值）
     ///
-    /// 走方法而不是直接读字段：Rust 2021 的闭包按字段捕获，
-    /// `sp.0` 会让闭包只捕获裸指针本身，Send 包装因此失效。
-    /// 通过方法访问则整个 `SendPtr` 被捕获，Send 约束成立。
-    fn get(&self) -> *mut std::ffi::c_void {
-        self.0
+    /// # Safety
+    /// 调用者必须保证 `raw` 是有效且引用计数已 +1 的 ANativeWindow 指针。
+    pub unsafe fn from_acquired(raw: *mut std::ffi::c_void) -> Option<Self> {
+        if raw.is_null() {
+            None
+        } else {
+            Some(Self { raw })
+        }
+    }
+
+    pub fn as_ptr(&self) -> *mut std::ffi::c_void {
+        self.raw
+    }
+
+    pub fn as_nonnull(&self) -> Option<std::ptr::NonNull<ndk_sys::ANativeWindow>> {
+        std::ptr::NonNull::new(self.raw as *mut ndk_sys::ANativeWindow)
     }
 }
 
-/// 解码器外部控制通道。
-///
-/// 为什么需要它：解码循环是死循环式的顺序消费，外部（UI 线程）要能
-/// 在**不打断循环**的前提下改变它的行为。用 `Mutex<Option<...>>` 而不是
-/// 消息队列，是因为控制指令天然"只关心最新值"：
-///   · 连续拖动进度条会连发几十次 seek，只有最后一次有意义
-///   · 暂停/播放是幂等的布尔量
-/// 队列会把它们全部排队执行，反而卡顿与积压。
+impl Drop for NativeWindowRef {
+    fn drop(&mut self) {
+        if !self.raw.is_null() {
+            unsafe {
+                ndk_sys::ANativeWindow_release(self.raw as *mut ndk_sys::ANativeWindow);
+            }
+            self.raw = std::ptr::null_mut();
+        }
+    }
+}
+
 pub struct Controls {
-    /// 暂停标志。true 时循环不再送输入、不再 release 输出，原地等待。
     paused: AtomicBool,
-    /// 待执行的 seek 目标（微秒）。Some 时循环会消费并清空。
     seek_target_us: Mutex<Option<i64>>,
-    /// 最近一次送显的 PTS（微秒）。UI 线程读它来刷新进度条。
-    ///
-    /// 为什么用 AtomicI64 而不是回调 UI：
-    ///   解码线程每帧都会更新它（30fps = 每秒 30 次），若每帧都跨线程
-    ///   通知 Slint，会把 UI 线程压满。UI 侧用 200ms 定时器来轮询，
-    ///   刷新率对人眼足够，代价可以忽略。
+    seek_serial: AtomicU64,
     last_pts_us: AtomicI64,
-    /// 是否已播完（收到 EOS）。播放器据此决定自动连播 / 循环 / 暂停。
     ended: AtomicBool,
 }
 
@@ -147,7 +127,7 @@ impl Default for Controls {
         Self {
             paused: AtomicBool::new(false),
             seek_target_us: Mutex::new(None),
-            // -1 = "还没有任何帧送显"，与 PTS 0（首帧）区分开
+            seek_serial: AtomicU64::new(0),
             last_pts_us: AtomicI64::new(-1),
             ended: AtomicBool::new(false),
         }
@@ -166,81 +146,55 @@ impl Controls {
     }
     pub fn request_seek(&self, pts_us: i64) {
         if let Ok(mut t) = self.seek_target_us.lock() {
-            *t = Some(pts_us);
+            *t = Some(pts_us.max(0));
         }
+        self.ended.store(false, Ordering::SeqCst);
+        self.seek_serial.fetch_add(1, Ordering::SeqCst);
+        self.last_pts_us.store(pts_us.max(0), Ordering::Relaxed);
     }
-    /// 取出并清空待处理 seek
-    /// 是否已播到结尾（EOS）。
-    ///
-    /// 单独一个标志而不是靠"线程结束"判断：解码线程结束后
-    /// CURRENT 里那个 VideoDecoder 还在（要等下次 play() 才清），
-    /// 所以只能靠这个原子量告诉播放器"这条播完了"。
-    fn mark_ended(&self) {
-        self.ended.store(true, Ordering::SeqCst);
-    }
-
     pub fn has_ended(&self) -> bool {
         self.ended.load(Ordering::SeqCst)
     }
-
+    fn mark_ended(&self) {
+        self.ended.store(true, Ordering::SeqCst);
+    }
     fn take_seek(&self) -> Option<i64> {
         self.seek_target_us.lock().ok().and_then(|mut t| t.take())
     }
 }
 
-/// 重同步冷却判定：距上一次重同步不足 3 秒就拒绝再跳。
-///
-/// 抽成函数是为了让调用点读起来是一句话 —— 这个条件本身承载了
-/// "防止 seek/flush 死循环"的职责，值得单独命名。
-fn resync_ok(now: std::time::Instant, last: &mut Option<std::time::Instant>) -> bool {
-    const COOLDOWN: std::time::Duration = std::time::Duration::from_secs(3);
-    match *last {
-        Some(t) if now.duration_since(t) < COOLDOWN => false,
-        _ => {
-            *last = Some(now);
-            true
-        }
-    }
-}
-
-/// 视频解码器。持有 extractor、codec 与停止标志。
 pub struct VideoDecoder {
     stop: Arc<AtomicBool>,
+    read_stop: Arc<AtomicBool>,
+    buffer: std::sync::Arc<crate::stream_source::SharedBuffer>,
     pub controls: Arc<Controls>,
     handle: Option<std::thread::JoinHandle<()>>,
 }
 
 impl VideoDecoder {
-    /// 用本地文件启动解码，输送到 `surface`。
-    ///
-    /// `path` 是已经下载好的 fMP4 分段（B 站的 .m4s）。
-    /// 返回后解码在后台线程进行，`stop()` 可停止。
     pub fn start(
         buffer: std::sync::Arc<crate::stream_source::SharedBuffer>,
         clock: Option<std::sync::Arc<crate::audio_out::PlayClock>>,
-        surface: *mut std::ffi::c_void,
+        surface: NativeWindowRef,
         on_first_frame: impl FnOnce() + Send + 'static,
         on_error: impl Fn(String) + Send + 'static,
     ) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
+        let read_stop = Arc::new(AtomicBool::new(false));
         let stop_for_thread = stop.clone();
+        let read_stop_for_thread = read_stop.clone();
         let controls = Arc::new(Controls::default());
         let controls_for_thread = controls.clone();
-        let sp = SendPtr(surface);
         let buffer_for_thread = buffer.clone();
-        let clock_for_thread = clock;
 
         let handle = std::thread::spawn(move || {
-            // 在闭包内（已成为新线程的栈）才解包指针。
-            // 若在外部 `sp.0` 提前取出，裸指针会被捕获进闭包，
-            // 编译期就会因为 *mut c_void 不是 Send 而报错。
-            let surface_ptr = sp.get();
             if let Err(e) = decode_loop(
-                surface_ptr,
+                surface,
                 buffer_for_thread,
-                clock_for_thread,
+                clock,
                 on_first_frame,
                 &stop_for_thread,
+                read_stop_for_thread,
                 &controls_for_thread,
             ) {
                 on_error(e);
@@ -249,6 +203,8 @@ impl VideoDecoder {
 
         Self {
             stop,
+            read_stop,
+            buffer,
             controls,
             handle: Some(handle),
         }
@@ -256,6 +212,8 @@ impl VideoDecoder {
 
     pub fn stop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
+        self.read_stop.store(true, Ordering::Relaxed);
+        self.buffer.notify_all();
         if let Some(h) = self.handle.take() {
             std::thread::spawn(move || {
                 let _ = h.join();
@@ -264,49 +222,107 @@ impl VideoDecoder {
     }
 }
 
-/// 解码主循环
+/// 获取当前有效的 ANativeWindow（引用计数 +1，由 RAII 管理）。
+fn acquire_surface_now() -> Option<NativeWindowRef> {
+    crate::video_surface::acquire_native_window()
+}
+
+/// 配置并启动一个新的 MediaCodec 实例（在 stop/flush 后重配也可复用）。
+unsafe fn build_and_configure_codec(
+    mime: &str,
+    format: &MediaFormat,
+    surface: &NativeWindowRef,
+) -> Result<MediaCodec, String> {
+    let mut last_err = String::new();
+    for attempt in 0..3 {
+        if attempt > 0 {
+            std::thread::sleep(Duration::from_millis(120));
+        }
+        let Some(fresh_codec) = MediaCodec::from_decoder_type(mime) else {
+            last_err = format!("找不到 {mime} 解码器");
+            continue;
+        };
+        // 先持有 RAII 引用，保证 configure 期间 NativeWindow 始终存活，绝不从临时值借裸指针
+        let mut held_fresh: Option<NativeWindowRef> = None;
+        let target = if attempt == 0 {
+            surface.as_nonnull()
+        } else {
+            held_fresh = acquire_surface_now();
+            held_fresh
+                .as_ref()
+                .and_then(|w| w.as_nonnull())
+                .or_else(|| surface.as_nonnull())
+        };
+        if let Some(nn) = target {
+            // 注意：这里必须让 NativeWindow 在 configure 成功期间存活，且释放多出来的引用。
+            // clone_from_ptr 会为 NativeWindow 自己 acquire 一份，drop 时 release 掉，
+            // 完全不会动到我们 RAII 持有的主 surface 引用。
+            let win = ndk::native_window::NativeWindow::clone_from_ptr(nn);
+            match fresh_codec.configure(format, Some(&win), MediaCodecDirection::Decoder) {
+                Ok(_) => {
+                    crate::mxprobe::log_public(&format!(
+                        "[Decoder] configure 成功 (attempt={attempt})"
+                    ));
+                    return Ok(fresh_codec);
+                }
+                Err(e) => {
+                    crate::mxprobe::log_public(&format!(
+                        "[Decoder] configure 尝试 {attempt} 失败: {e:?}"
+                    ));
+                    last_err = format!("{e:?}");
+                }
+            }
+        } else {
+            last_err = "Surface 句柄为空".into();
+        }
+    }
+    Err(format!("configure 失败: {last_err}"))
+}
+
 fn decode_loop(
-    surface: *mut std::ffi::c_void,
+    initial_surface: NativeWindowRef,
     buffer: std::sync::Arc<crate::stream_source::SharedBuffer>,
     clock: Option<std::sync::Arc<crate::audio_out::PlayClock>>,
     on_first_frame: impl FnOnce(),
     stop: &AtomicBool,
+    read_stop: Arc<AtomicBool>,
     controls: &Controls,
 ) -> Result<(), String> {
     unsafe {
-        // ---- 1. 解封装 ----
-        //
-        // 数据源走 AMediaDataSource（自定义 readAt 回调），**不用** fd。
-        //
-        // 原因见 stream_source.rs 的长注释：setDataSourceFd 的 len 是
-        // 打开瞬间定死的，文件再涨它看不见，必然在那一刻的 EOF 卡死。
-        // AMediaDataSource 让解码器每次要数据都回调我们，我们再去等
-        // 下载线程把这一段写下来 —— 这才是真正的边下边播。
         let ex = raw_extractor::AMediaExtractor_new();
         if ex.is_null() {
             return Err("AMediaExtractor_new 失败".into());
         }
 
-        let ds = crate::stream_source::create_data_source(buffer.clone());
-        if ds.is_null() {
-            raw_extractor::AMediaExtractor_delete(ex);
-            return Err("创建 AMediaDataSource 失败".into());
-        }
+        let mut ds_guard = match crate::stream_source::create_data_source(
+            buffer.clone(),
+            Some(read_stop),
+        ) {
+            Some(g) => g,
+            None => {
+                raw_extractor::AMediaExtractor_delete(ex);
+                return Err("创建 AMediaDataSource 失败".into());
+            }
+        };
 
-        let r = raw_extractor::AMediaExtractor_setDataSourceCustom(ex, ds);
+        let r = raw_extractor::AMediaExtractor_setDataSourceCustom(ex, ds_guard.as_ptr());
+        // 无论成功失败，外层 AMediaDataSource 包装结构都可以立即释放（回调与 userdata 已拷贝），
+        // SourceCtx 由 ds_guard 继续持有到解码循环结束，绝不会泄漏。
+        ds_guard.release_outer();
+
         if r != 0 {
+            drop(ds_guard);
             raw_extractor::AMediaExtractor_delete(ex);
-            ndk_sys::AMediaDataSource_delete(ds);
             return Err(format!("setDataSourceCustom 失败: {r}"));
         }
 
         let tracks = raw_extractor::AMediaExtractor_getTrackCount(ex);
         if tracks == 0 {
+            drop(ds_guard);
             raw_extractor::AMediaExtractor_delete(ex);
             return Err("文件里没有轨道".into());
         }
 
-        // 选第一条视频轨
         let mut video_idx = None;
         let mut format = MediaFormat::new();
 
@@ -324,11 +340,6 @@ fn decode_loop(
 
             if desc.contains("video/") {
                 video_idx = Some(i);
-                // 把 AMediaFormat 转成 ndk 的 MediaFormat。
-                // ndk 的 MediaFormat::from_ptr 是 unsafe 且要求所有权转移，
-                // 这里我们复制一份再用，原对象照常 delete。
-                // from_ptr 接管所有权（要求 NonNull），所以之后不能再 delete。
-                // 我们的 AMediaFormat 是自声明的不透明类型，转成 ndk_sys 的即可。
                 if let Some(nn) = std::ptr::NonNull::new(fmt as *mut ndk_sys::AMediaFormat) {
                     format = MediaFormat::from_ptr(nn);
                 }
@@ -338,135 +349,133 @@ fn decode_loop(
         }
 
         let Some(vidx) = video_idx else {
+            drop(ds_guard);
             raw_extractor::AMediaExtractor_delete(ex);
             return Err("没有找到视频轨".into());
         };
 
         raw_extractor::AMediaExtractor_selectTrack(ex, vidx);
 
-        // 取 mime 建解码器
         let mime = format
             .str("mime")
             .map(|s| s.to_string())
             .unwrap_or_else(|| "video/avc".into());
 
-        // ---- 2. 建解码器 与 3. 配置到 Surface ----
-        // 注意：若某次 configure 失败，codec 状态即被损坏，必须用全新实例重试；
-        // 同时轮询获取最新有效的 ANativeWindow，彻底杜绝 Surface 过渡导致的 ErrorUnknown。
-        let mut active_codec = None;
-        let mut last_err = None;
-
-        for attempt in 0..5 {
-            if attempt > 0 {
-                std::thread::sleep(Duration::from_millis(100));
+        let mut surface_ref = initial_surface;
+        let mut codec = match build_and_configure_codec(&mime, &format, &surface_ref) {
+            Ok(c) => c,
+            Err(e) => {
+                drop(ds_guard);
+                raw_extractor::AMediaExtractor_delete(ex);
+                return Err(e);
             }
-
-            let Some(fresh_codec) = MediaCodec::from_decoder_type(&mime) else {
-                last_err = Some(format!("找不到 {mime} 解码器"));
-                continue;
-            };
-
-            let cur_surface = if attempt == 0 {
-                surface
-            } else {
-                crate::video_surface::acquire_native_window().unwrap_or(surface)
-            };
-
-            if let Some(nn) = std::ptr::NonNull::new(cur_surface as *mut ndk_sys::ANativeWindow) {
-                let win = NativeWindow::from_ptr(nn);
-                match fresh_codec.configure(&format, Some(&win), MediaCodecDirection::Decoder) {
-                    Ok(_) => {
-                        crate::mxprobe::log_public(&format!(
-                            "[Decoder] configure 成功 (attempt={attempt}, surface={cur_surface:?})"
-                        ));
-                        active_codec = Some(fresh_codec);
-                        break;
-                    }
-                    Err(e) => {
-                        crate::mxprobe::log_public(&format!(
-                            "[Decoder] configure 尝试 {attempt} 失败: {e:?}"
-                        ));
-                        last_err = Some(format!("{e:?}"));
-                    }
-                }
-            } else {
-                last_err = Some("Surface 句柄为空".into());
-            }
-        }
-
-        let Some(codec) = active_codec else {
-            raw_extractor::AMediaExtractor_delete(ex);
-            return Err(format!(
-                "configure 失败: {}",
-                last_err.unwrap_or_else(|| "无法连接渲染表面".into())
-            ));
         };
 
-        codec.start().map_err(|e| format!("start 失败: {e:?}"))?;
+        if let Err(e) = codec.start() {
+            drop(ds_guard);
+            raw_extractor::AMediaExtractor_delete(ex);
+            return Err(format!("start 失败: {e:?}"));
+        }
 
-        // ---- 4. 解码循环 ----
+        // 解码循环状态
         let mut input_done = false;
-        let mut output_done = false;
+        let mut eos_rendered = false;
+        let mut seeking_flush_needed = false;
         let timeout = Duration::from_millis(8);
 
-        // PTS 帧同步时钟，杜绝硬件极限无等待刷帧导致的“快进/倍速播放”
         let mut first_pts: Option<i64> = None;
-        let mut start_instant: Option<std::time::Instant> = None;
+        let mut start_instant: Option<Instant> = None;
         let mut first_frame_sent = false;
         let mut on_first_frame = Some(on_first_frame);
-        // seek 后需要丢弃到目标 PTS 为止的帧（extractor 只能跳到关键帧）
         let mut seek_drop_until_us: Option<i64> = None;
         let mut avsync_tick: u32 = 0;
         let mut aligned_once = false;
-        let mut empty_after_input_done: u32 = 0;
-        // 上一次"视频落后太多"重同步的时刻。用来做冷却，
-        // 防止 seek→flush→仍落后→seek 的死循环（见下面重同步分支的注释）。
-        let mut last_resync: Option<std::time::Instant> = None;
+        let mut last_seek_serial = controls.seek_serial.load(Ordering::SeqCst);
+        // 暂停期间执行了 seek：标记需要解码并送显一帧目标画面后继续保持暂停
+        let mut paused_seek_preview_pending = false;
 
-        while !output_done && !stop.load(Ordering::Relaxed) {
-            // ---- 外部控制：暂停 ----
-            //
-            // 暂停时**不能**继续 dequeue 输入：MediaCodec 的输入/输出缓冲
-            // 是有限资源，暂停期间持续灌数据会填满内部队列，恢复后先猛冲
-            // 一大段旧帧。所以暂停就老老实实睡，什么都不做。
-            if controls.is_paused() {
-                std::thread::sleep(Duration::from_millis(20));
-                // 暂停会冻结 PTS 时钟基准，否则恢复瞬间会因为
-                // "已流逝的时间" 远超 "已解码的 PTS" 而触发追赶重置。
+        // 用于在 EOS 驻留 / 暂停期间响应停止与 seek 的小睡眠
+        while !stop.load(Ordering::Relaxed) {
+            // ---- 1. seek 优先于暂停处理：暂停状态下也能拖动进度条 / 跳帧回看 ----
+            if let Some(target_us) = controls.take_seek() {
+                const SEEK_TO_PREVIOUS_SYNC: i32 = 0;
+                let r = raw_extractor::AMediaExtractor_seekTo(ex, target_us, SEEK_TO_PREVIOUS_SYNC);
+                crate::mxprobe::log_public(&format!(
+                    "[Seek] video seekTo({target_us}us) -> {r}"
+                ));
+                if r == 0 {
+                    // EOS 后 MediaCodec 内部状态处于 EOS 模式，仅 flush 部分机型无法恢复输入：
+                    // 直接 stop -> configure -> start 重建干净状态机。
+                    if eos_rendered || input_done {
+                        codec.stop().ok();
+                        match build_and_configure_codec(&mime, &format, &surface_ref) {
+                            Ok(new_c) => {
+                                codec = new_c;
+                                if let Err(e) = codec.start() {
+                                    return Err(format!("seek 后重启解码器失败: {e:?}"));
+                                }
+                            }
+                            Err(e) => {
+                                // Surface 可能被系统换了：重新拿一次再试
+                                if let Some(fresh_s) = acquire_surface_now() {
+                                    surface_ref = fresh_s;
+                                    codec = build_and_configure_codec(&mime, &format, &surface_ref)
+                                        .map_err(|e2| format!("seek 后重配失败: {e2}"))?;
+                                    codec.start().map_err(|e2| format!("重启 start 失败: {e2:?}"))?;
+                                } else {
+                                    return Err(format!("seek 后重配失败: {e}"));
+                                }
+                            }
+                        }
+                    } else {
+                        codec.flush().ok();
+                    }
+                    input_done = false;
+                    eos_rendered = false;
+                    seeking_flush_needed = true;
+                    first_pts = None;
+                    start_instant = None;
+                    aligned_once = false;
+                    seek_drop_until_us = if target_us > 0 { Some(target_us) } else { None };
+                    controls.last_pts_us.store(target_us, Ordering::Relaxed);
+                    last_seek_serial = controls.seek_serial.load(Ordering::SeqCst);
+                    if controls.is_paused() {
+                        paused_seek_preview_pending = true;
+                    }
+                }
+            }
+
+            // 防止并发 seek 计数变化漏处理（例如连续点击快进）
+            let cur_serial = controls.seek_serial.load(Ordering::SeqCst);
+            if cur_serial != last_seek_serial {
+                last_seek_serial = cur_serial;
+                continue;
+            }
+
+            // ---- 2. 已播完（EOS 已送显）：原地驻留，等待 seek / stop ----
+            if eos_rendered {
+                std::thread::sleep(Duration::from_millis(50));
                 first_pts = None;
                 start_instant = None;
                 continue;
             }
 
-            // ---- 外部控制：seek ----
-            //
-            // 实现要点：AMediaExtractor_seekTo 是 SEEK_TO_PREVIOUS_SYNC，
-            // 即它会跳到目标时间**之前最近的关键帧**，不可能精确到帧。
-            // 因此必须把 seek 之后、目标 PTS 之前的帧全部丢弃，
-            // 否则画面会先闪回上一段关键帧再跳到目标位置。
-            //
-            // SEEK_TO_CLOSEST_SYNC = 2，SEEK_TO_PREVIOUS_SYNC = 0
-            if let Some(target_us) = controls.take_seek() {
-                const SEEK_TO_CLOSEST_SYNC: i32 = 2;
-                let r = raw_extractor::AMediaExtractor_seekTo(ex, target_us, SEEK_TO_CLOSEST_SYNC);
-                crate::mxprobe::log_public(&format!(
-                    "[Seek] extractor.seekTo({target_us}us) -> {r}"
-                ));
-                if r == 0 {
-                    // 解码器内部仍有旧的参考帧/未来帧，必须 flush 掉，
-                    // 否则 seek 后第一批输出是 seek 前的残帧。
+            // ---- 3. 暂停：不送新输入、不消费输出，保持当前画面静止 ----
+            // 例外：刚执行过 seek 的暂停预览，放行到送输入/取输出，送显一帧后再回到暂停分支
+            if controls.is_paused() && !paused_seek_preview_pending {
+                if seeking_flush_needed {
                     codec.flush().ok();
-                    // 输入还没结束，允许继续送
-                    input_done = false;
-                    // 重置 PTS 基准：seek 后的第一帧就是新起点
-                    first_pts = None;
-                    start_instant = None;
-                    // 记下丢弃阈值
-                    seek_drop_until_us = Some(target_us);
+                    seeking_flush_needed = false;
                 }
+                std::thread::sleep(Duration::from_millis(20));
+                first_pts = None;
+                start_instant = None;
+                continue;
             }
 
-            // 送输入
+            seeking_flush_needed = false;
+
+            // ---- 4. 送输入 ----
             if !input_done {
                 match codec.dequeue_input_buffer(timeout) {
                     Ok(DequeuedInputBufferResult::Buffer(mut buf)) => {
@@ -478,78 +487,95 @@ fn decode_loop(
                         );
 
                         if n < 0 {
-                            // 输入结束：向 queue_input_buffer 提交 flags=4 (BUFFER_FLAG_END_OF_STREAM)
-                            const BUFFER_FLAG_END_OF_STREAM: u32 = 4;
-                            codec
-                                .queue_input_buffer(
-                                    buf,
-                                    0,
-                                    0,
-                                    0,
-                                    BUFFER_FLAG_END_OF_STREAM,
-                                )
-                                .ok();
-                            input_done = true;
+                            // 关键判定：只有**文件确实已下载完成**且当前已没有样本时间时，
+                            // 才是真正的片尾 EOS！下载中断/弱网导致的 -1 绝不伪造 EOS 触发连播。
+                            let sample_time = raw_extractor::AMediaExtractor_getSampleTime(ex);
+                            if buffer.is_finished() && sample_time < 0 {
+                                const BUFFER_FLAG_END_OF_STREAM: u32 = 4;
+                                codec
+                                    .queue_input_buffer(
+                                        buf,
+                                        0,
+                                        0,
+                                        0,
+                                        BUFFER_FLAG_END_OF_STREAM,
+                                    )
+                                    .ok();
+                                input_done = true;
+                            } else {
+                                // 数据暂未就绪：归还空输入缓冲（不 queue 数据），稍后再读同一帧
+                                codec.queue_input_buffer(buf, 0, 0, 0, 0).ok();
+                                std::thread::sleep(Duration::from_millis(50));
+                            }
                         } else {
                             let pts = raw_extractor::AMediaExtractor_getSampleTime(ex);
-                            // 注意：AMediaExtractor_getSampleTime 返回的是微秒 (us)，绝不能再乘以 1000
                             let pts_us = if pts >= 0 { pts as u64 } else { 0 };
-                            codec
-                                .queue_input_buffer(
-                                    buf,
-                                    0,
-                                    n as usize,
-                                    pts_us,
-                                    0,
-                                )
-                                .ok();
+                            if codec
+                                .queue_input_buffer(buf, 0, n as usize, pts_us, 0)
+                                .is_err()
+                            {
+                                // queue 失败时该输入缓冲已随调用释放或失效，直接继续
+                            }
                             raw_extractor::AMediaExtractor_advance(ex);
                         }
                     }
                     Ok(DequeuedInputBufferResult::TryAgainLater) => {}
-                    Err(e) => return Err(format!("dequeue_input 失败: {e:?}")),
+                    Err(e) => {
+                        if !stop.load(Ordering::Relaxed) {
+                            return Err(format!("dequeue_input 失败: {e:?}"));
+                        }
+                    }
                 }
             }
 
-            // 取输出
+            // ---- 5. 取输出 ----
             match codec.dequeue_output_buffer(timeout) {
                 Ok(DequeuedOutputBufferInfoResult::Buffer(buf)) => {
-                    // AMediaCodec 的 buffer 标志常量。
-                    // ndk crate 没有导出它，但 AOSP 里定义为 1<<2。
                     const BUFFER_FLAG_END_OF_STREAM: u32 = 4;
-
                     let eos = buf.info().flags() & BUFFER_FLAG_END_OF_STREAM != 0;
                     let pts_us = buf.info().presentation_time_us();
 
-                    if eos {
-                        crate::mxprobe::log_public("[Decoder] 收到 BUFFER_FLAG_END_OF_STREAM，标记播放结束");
-                        codec.release_output_buffer(buf, false).ok();
-                        output_done = true;
-                        controls.mark_ended();
-                        break;
-                    }
-
-                    empty_after_input_done = 0;
-
-                    // seek 落点校正：extractor 只能 seek 到关键帧，
-                    // 目标时间之前的帧必须丢弃，否则会先闪回一段旧内容。
-                    // render=false 让这些帧直接不进入合成器。
+                    // seek 落点校正：丢弃目标 PTS 之前的帧
                     if let Some(target) = seek_drop_until_us {
-                        if pts_us >= 0 && pts_us < target {
+                        if !eos && pts_us >= 0 && pts_us < target {
                             codec.release_output_buffer(buf, false).ok();
                             continue;
                         }
-                        // 到达或越过目标点，结束丢弃阶段
                         seek_drop_until_us = None;
-                        crate::mxprobe::log_public(&format!(
-                            "[Seek] 落点到达 pts={pts_us}us（目标 {target}us）"
-                        ));
                     }
 
-                    // 【首帧绝对保护】
-                    // 无论此时音频跑了多久，首帧必须立即强制送显渲染（render=true），
-                    // 绝对不可被任何 AVSync 追帧判定或 drop 丢弃！
-                    // 这是破除封面遮挡与黑屏、让视频第一帧秒级上屏的核心保证！
+                    if eos {
+                        codec.release_output_buffer(buf, false).ok();
+                        input_done = true;
+                        if paused_seek_preview_pending {
+                            // seek 到文件末尾且暂停：显示最后一帧后保持暂停
+                            eos_rendered = true;
+                        }
+                        controls.mark_ended();
+                        crate::mxprobe::log_public(&format!(
+                            "[Decoder] 片尾 EOS 已渲染 (pts={}ms)",
+                            pts_us / 1000
+                        ));
+                        paused_seek_preview_pending = false;
+                        continue;
+                    }
+
+                    // 暂停态 seek 预览：丢弃目标之前的帧（上面已处理），首个到达的帧立即送显并重新挂起
+                    if paused_seek_preview_pending {
+                        codec.release_output_buffer(buf, true).ok();
+                        if pts_us >= 0 {
+                            controls.last_pts_us.store(pts_us, Ordering::Relaxed);
+                        }
+                        paused_seek_preview_pending = false;
+                        // 送完预览帧后，立即把已经灌进 codec 的后续缓冲清掉，保持画面停在预览帧
+                        //（因为输入只灌了少量帧，codec.flush() 会让解码器复位并需要重 seek 同一位置；
+                        // 这里不 flush，而是保持 input_done=false 让暂停分支自然冻结剩余输出）
+                        continue;
+                    }
+
+
+
+                    // 首帧绝对保护：立即送显，破除封面遮挡
                     if !first_frame_sent {
                         first_frame_sent = true;
                         codec.release_output_buffer(buf, true).ok();
@@ -560,72 +586,22 @@ fn decode_loop(
                             cb();
                         }
                         crate::mxprobe::log_public(&format!(
-                            "[Decoder] 首帧成功强制送显并通知 UI, pts={}ms",
+                            "[Decoder] 首帧送显成功, pts={}ms",
                             pts_us / 1000
                         ));
-                        if eos {
-                            output_done = true;
-                            controls.mark_ended();
-                        }
                         continue;
                     }
 
-                    // ==================================================
-                    // 音画同步：以音频时钟为基准
-                    // ==================================================
-                    //
-                    // 有音频时（绝大多数情况）：
-                    //   每帧先读 audio_clock.position_us()，算 diff：
-                    //     · 视频超前  → 睡到该显示的时刻再送显
-                    //     · 视频落后  → 立即送显，靠后续帧自然追平
-                    //                  （落后太多时直接跳帧，见下面 300ms 分支）
-                    //
-                    //   绝不能让视频自己走内部时钟：解码器一有抖动
-                    //   （尤其是硬解队列排满时）就会与声音漂移，
-                    //   几分钟后能差出好几秒。
-                    //
-                    // 没有音频时：
-                    //   退回原来的"首帧基准 + 单调时钟"方案，保证 1.0x 速度。
                     if pts_us >= 0 {
-                        // 音频时钟只有在"已经开始走"时才可信。
-                        //
-                        // 踩过的坑：音频流被误关时 position_us() 恒为 0，
-                        // 于是每一帧都算出 diff = pts - 0 > 0，全部走
-                        // "sleep 到该显示的时刻"分支，每帧睡 100ms →
-                        // 观感就是播放速度变得极慢。
-                        //
-                        // 判据：音频位置 <= 0 说明还没真正开始播放
-                        // （首帧未消费 / 流被关），此时退回内部时钟。
-                        // position_us() 返回 -1 表示"这条时钟已作废"
-                        //（见 PlayClock::dead）。此时必须退回内部时钟 ——
-                        // 否则会拿一个冻结的值做比较，diff 永远极大，
-                        // 每一帧都被判"落后"而丢弃，画面就卡住了。
                         let audio_pos_opt = clock
                             .as_ref()
+                            .filter(|c| !c.is_dead() && !c.is_paused())
                             .map(|c| c.position_us())
                             .filter(|&p| p > 0);
 
-                        // 首次拿到有效音频位置时，若偏差极大（比如刚 seek
-                        // 或全屏重建），直接丢弃这些帧快速收敛，
-                        // 而不是让它们排队慢慢追 —— 否则会有几秒的错位残留。
                         if let Some(audio_pos) = audio_pos_opt {
-                            if !aligned_once {
-                                aligned_once = true;
-                                let d = pts_us - audio_pos;
-                                if d.abs() > 500_000 {
-                                    crate::mxprobe::log_public(&format!(
-                                        "[AVSync] 初次对齐偏差 {}ms，进入追帧模式",
-                                        d / 1000
-                                    ));
-                                }
-                            }
-                            // 视频 PTS 与音频位置在同一时间轴上比较。
-                            // 两者都来自同一条 DASH 的时间原点，可直接相减。
+                            aligned_once = true;
                             let diff_us = pts_us - audio_pos;
-
-                            // 每 2 秒打一次同步偏差，用来客观判断音画是否对齐。
-                            // 没有这个度量就只能靠耳朵，而"快了还是慢了"
-                            // 在几帧范围内根本听不出来。
                             avsync_tick += 1;
                             if avsync_tick % 60 == 0 {
                                 crate::mxprobe::log_public(&format!(
@@ -637,89 +613,59 @@ fn decode_loop(
                             }
 
                             if diff_us > 10_000 {
-                                // 视频超前 > 10ms：精准等到该显示的时刻
                                 let wait = diff_us.min(80_000) as u64;
                                 std::thread::sleep(Duration::from_micros(wait));
                             } else if diff_us < -120_000 {
-                                // 视频落后超过 120ms：跳过当前帧快速追平，绝不盲目向未下载未来区域执行 seek（防止 readAt 卡死）
+                                // 视频落后超过 120ms：丢帧追平（不更新 last_pts_us 以免进度条乱跳）
                                 codec.release_output_buffer(buf, false).ok();
-
-                                // 丢帧之后若已到流尾，直接标结束并退出
-                                if eos {
-                                    output_done = true;
-                                    controls.mark_ended();
-                                    break;
-                                }
                                 continue;
                             }
                         } else {
-                            // 无音频：使用内部时钟
+                            // 无音频时钟 / 音频暂停中：用内部单调时钟按 PTS 走，保证 1.0x 速度
                             if first_pts.is_none() {
                                 first_pts = Some(pts_us);
-                                start_instant = Some(std::time::Instant::now());
+                                start_instant = Some(Instant::now());
                             } else if let (Some(base_pts), Some(start_t)) = (first_pts, start_instant) {
                                 let target_elapsed_us = pts_us - base_pts;
                                 let actual_elapsed_us = start_t.elapsed().as_micros() as i64;
                                 let diff_us = target_elapsed_us - actual_elapsed_us;
-
                                 if diff_us > 0 {
                                     if diff_us <= 80_000 {
                                         std::thread::sleep(Duration::from_micros(diff_us as u64));
                                     } else {
                                         first_pts = Some(pts_us);
-                                        start_instant = Some(std::time::Instant::now());
+                                        start_instant = Some(Instant::now());
                                     }
                                 } else if diff_us < -150_000 {
+                                    // 内部时钟落后太多不盲目丢帧（避免无声视频看起来跳帧）
                                     first_pts = Some(pts_us);
-                                    start_instant = Some(std::time::Instant::now());
+                                    start_instant = Some(Instant::now());
                                 }
                             }
                         }
                     }
 
-                    // render=true → 交给 Surface 显示。
                     codec.release_output_buffer(buf, true).ok();
-
-                    // 记下当前播放位置，UI 线程轮询它刷新进度条
                     if pts_us >= 0 {
                         controls.last_pts_us.store(pts_us, Ordering::Relaxed);
                     }
-
-                    // 首帧已送达 SurfaceView，通知 UI 淡出封面占位图
-                    if !first_frame_sent {
-                        first_frame_sent = true;
-                        if let Some(cb) = on_first_frame.take() {
-                            cb();
-                        }
-                    }
-
-                    if eos {
-                        output_done = true;
-                        controls.mark_ended();
-                    }
                 }
-                Ok(DequeuedOutputBufferInfoResult::OutputFormatChanged) => {
-                    // 输出格式变化（首帧常见），继续即可
-                }
+                Ok(DequeuedOutputBufferInfoResult::OutputFormatChanged) => {}
                 Ok(DequeuedOutputBufferInfoResult::OutputBuffersChanged) => {}
-                Ok(DequeuedOutputBufferInfoResult::TryAgainLater) => {
-                    if input_done {
-                        empty_after_input_done += 1;
-                        if empty_after_input_done >= 25 {
-                            crate::mxprobe::log_public("[Decoder] 输入已结束且无更多输出，判定播放结束");
-                            output_done = true;
-                            controls.mark_ended();
-                            break;
-                        }
+                Ok(DequeuedOutputBufferInfoResult::TryAgainLater) => {}
+                Err(e) => {
+                    if !stop.load(Ordering::Relaxed) {
+                        return Err(format!("dequeue_output 失败: {e:?}"));
                     }
                 }
-                Err(e) => return Err(format!("dequeue_output 失败: {e:?}")),
             }
         }
 
         codec.stop().ok();
+        drop(ds_guard);
         raw_extractor::AMediaExtractor_delete(ex);
     }
 
     Ok(())
 }
+

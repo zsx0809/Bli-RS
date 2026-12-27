@@ -131,6 +131,7 @@ export component VideoDetailView inherits Rectangle {
     /// 点击某条评论的「回复」。参数：被回复者昵称、该评论时间（作为定位标识）。
     /// Rust 侧据此把输入框切到「回复 @某人」模式。
     callback reply_clicked(string, string);
+    callback retry_play();
 
     // ---- 评论输入 ----
     //
@@ -138,10 +139,11 @@ export component VideoDetailView inherits Rectangle {
     // UI 只做：显示输入框 / 收集文本 / 转发提交动作。
     in property <bool> logged_in: false;
     in-out property <string> comment_text: "";
-    in property <string> comment_status: "";
-    in property <bool> comment_sending: false;
+    in-out property <string> comment_status: "";
+    in-out property <bool> comment_sending: false;
     /// 正在回复谁。空串表示发顶层评论。
     in-out property <string> reply_target: "";
+    in-out property <string> reply_target_rpid: "";
     callback comment_submit();
     callback comment_cancel_reply();
     callback request_login();
@@ -226,7 +228,7 @@ export component VideoDetailView inherits Rectangle {
     in-out property <bool> awaiting_play: false;
 
     /// 是否处于暂停状态（用于把播放键画成三角/双竖线）
-    in property <bool> paused: false;
+    in-out property <bool> paused: false;
 
     // ----------------------------------------------------------------------
     // 全屏播放
@@ -559,7 +561,6 @@ export component VideoDetailView inherits Rectangle {
             tap(x, y) => {
                 // 等待起播时，点画面就等于按播放键起播，且控件立刻消失
                 if (root.awaiting_play) {
-                    root.awaiting_play = false;
                     root.controls_visible = false;
                     root.toggle_play();
                 } else {
@@ -611,7 +612,6 @@ export component VideoDetailView inherits Rectangle {
 
             pan_finished(dx, dy, vx, vy) => {
                 if (root.hud_mode == "seek" && root.seek_preview >= 0.0) {
-                    root.progress = root.seek_preview;
                     root.seek_to(root.seek_preview);
                 }
                 root.seek_preview = -1.0;
@@ -710,6 +710,71 @@ export component VideoDetailView inherits Rectangle {
         //
         // 起播入口仍然保留两条（点画面 / 点控制条播放键），只是不再提示。
 
+        // 播放失败提示：显示真实错误原因 + 返回入口 + 重试按钮，不再只挂一张死封面
+        if root.detail.load_error != "" : Rectangle {
+            x: 0px;
+            y: 0px;
+            width: parent.width;
+            height: parent.height;
+            background: #000000bb;
+
+            VerticalLayout {
+                alignment: center;
+                spacing: 14px;
+                padding: 24px;
+
+                Text {
+                    text: root.detail.load_error;
+                    color: #ffffff;
+                    font-size: 14px;
+                    wrap: word-wrap;
+                    horizontal-alignment: center;
+                }
+
+                HorizontalLayout {
+                    alignment: center;
+                    spacing: 24px;
+
+                    Rectangle {
+                        width: 104px;
+                        height: 38px;
+                        border-radius: Theme.radius_full;
+                        background: Theme.primary;
+                        Text {
+                            text: "重试播放";
+                            color: Theme.on_primary;
+                            font-size: 14px;
+                            font-weight: 600;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                        }
+                        TouchArea {
+                            clicked => {
+                                root.retry_play();
+                            }
+                        }
+                    }
+
+                    Rectangle {
+                        width: 96px;
+                        height: 38px;
+                        border-radius: Theme.radius_full;
+                        background: #ffffff22;
+                        Text {
+                            text: "返回";
+                            color: #ffffff;
+                            font-size: 14px;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                        }
+                        TouchArea {
+                            clicked => { root.back_clicked(); }
+                        }
+                    }
+                }
+            }
+        }
+
         // ==================================================================
         // 浮层控制条 —— 极简风格（参考 PiliPlus / B 站客户端）
         //
@@ -723,7 +788,7 @@ export component VideoDetailView inherits Rectangle {
         //   竖屏视频本来就矮，再扣掉就更憋屈。现在改成渐隐蒙版，
         //   视觉上只压暗、不遮挡，视频仍是主角。
         // ==================================================================
-        if root.controls_visible && root.detail.load_error == "" : Rectangle {
+        if root.controls_visible || root.detail.load_error != "" : Rectangle {
             x: 0px;
             y: 0px;
             width: parent.width;
@@ -809,7 +874,6 @@ export component VideoDetailView inherits Rectangle {
                 // 这是 PiliPlus 的观感来源之一 —— 通长的细线。
                 tap(px, py) => {
                     let frac = Math.max(0.0, Math.min(1.0, (px / 1px) / (self.width / 1px)));
-                    root.progress = frac;
                     root.seek_to(frac);
                 }
 
@@ -824,7 +888,6 @@ export component VideoDetailView inherits Rectangle {
                 }
                 pan_finished(dx, dy, vx, vy) => {
                     if (root.seek_preview >= 0.0) {
-                        root.progress = root.seek_preview;
                         root.seek_to(root.seek_preview);
                     }
                     root.seek_preview = -1.0;
@@ -908,8 +971,7 @@ export component VideoDetailView inherits Rectangle {
 
                     tap(x, y) => {
                         if (root.awaiting_play) {
-                            root.awaiting_play = false;
-                            root.controls_visible = false;
+                                    root.controls_visible = false;
                         }
                         root.toggle_play();
                     }
@@ -1814,10 +1876,12 @@ export component VideoDetailView inherits Rectangle {
                                                 reply_btn_touch := TouchArea {
                                                     clicked => {
                                                         root.reply_target = comment.user_name;
+                                                        root.reply_target_rpid = comment.rpid;
+                                                        root.comment_status = "";
                                                         root.reply_panel_open = true;
-                                                        root.reply_clicked(
-                                                            comment.user_name,
-                                                            comment.pubtime);
+                                                        if !root.logged_in {
+                                                            root.request_login();
+                                                        }
                                                     }
                                                 }
                                             }
@@ -1846,67 +1910,76 @@ export component VideoDetailView inherits Rectangle {
     // ----------------------------------------------------------------------
     // 左右双边缘侧滑返回（左边右滑、右边左滑均返回首页）
     // ----------------------------------------------------------------------
-    left_edge_back := GestureArea {
+    // 左右边缘侧滑返回：只在**播放区下方**的内容区生效，避免抢走播放区内的横滑快进/快退手势
+    if !root.is_fullscreen && root.detail.load_error == "" : Rectangle {
         x: 0px;
-        y: root.safe_top + 48px;
-        width: 44px;
-        height: Math.max(0px, root.height - root.safe_top - 48px);
+        y: root.player_top + root.player_height;
+        width: root.width;
+        height: Math.max(0px, root.height - (root.player_top + root.player_height));
+        background: transparent;
 
-        tap_slop: 8px;
-        axis_ratio: 0.9;
-        vertical_enabled: false;
+        left_edge_back := GestureArea {
+            x: 0px;
+            y: 0px;
+            width: 32px;
+            height: parent.height;
+            tap_slop: 10px;
+            axis_ratio: 1.3;
+            vertical_enabled: false;
+            enabled: !root.reply_panel_open && !root.show_settings_panel && !root.show_quality_panel;
 
-        tap(x, y) => { }
+            tap(x, y) => { }
 
-        pan_started(axis) => {
-            root.left_edge_active = true;
-            root.left_edge_dx = 0px;
-        }
-        pan_moved(dx, dy) => {
-            if (dx > 0px) { root.left_edge_dx = dx; }
-        }
-        pan_finished(dx, dy, vx, vy) => {
-            root.left_edge_active = false;
-            root.left_edge_dx = 0px;
-            if (dx > 20px || (vx / 1px) > 0.8) {
-                root.back_clicked();
+            pan_started(axis) => {
+                root.left_edge_active = true;
+                root.left_edge_dx = 0px;
+            }
+            pan_moved(dx, dy) => {
+                if (dx > 0px) { root.left_edge_dx = dx; }
+            }
+            pan_finished(dx, dy, vx, vy) => {
+                root.left_edge_active = false;
+                root.left_edge_dx = 0px;
+                if (dx > 56px) {
+                    root.back_clicked();
+                }
+            }
+            pan_cancelled => {
+                root.left_edge_active = false;
+                root.left_edge_dx = 0px;
             }
         }
-        pan_cancelled => {
-            root.left_edge_active = false;
-            root.left_edge_dx = 0px;
-        }
-    }
 
-    right_edge_back := GestureArea {
-        x: root.width - 44px;
-        y: root.safe_top + 48px;
-        width: 44px;
-        height: Math.max(0px, root.height - root.safe_top - 48px);
+        right_edge_back := GestureArea {
+            x: parent.width - 32px;
+            y: 0px;
+            width: 32px;
+            height: parent.height;
+            tap_slop: 10px;
+            axis_ratio: 1.3;
+            vertical_enabled: false;
+            enabled: !root.reply_panel_open && !root.show_settings_panel && !root.show_quality_panel;
 
-        tap_slop: 8px;
-        axis_ratio: 0.9;
-        vertical_enabled: false;
+            tap(x, y) => { }
 
-        tap(x, y) => { }
-
-        pan_started(axis) => {
-            root.right_edge_active = true;
-            root.right_edge_dx = 0px;
-        }
-        pan_moved(dx, dy) => {
-            if (dx < 0px) { root.right_edge_dx = dx; }
-        }
-        pan_finished(dx, dy, vx, vy) => {
-            root.right_edge_active = false;
-            root.right_edge_dx = 0px;
-            if (dx < -20px || (vx / 1px) < -0.8) {
-                root.back_clicked();
+            pan_started(axis) => {
+                root.right_edge_active = true;
+                root.right_edge_dx = 0px;
             }
-        }
-        pan_cancelled => {
-            root.right_edge_active = false;
-            root.right_edge_dx = 0px;
+            pan_moved(dx, dy) => {
+                if (dx < 0px) { root.right_edge_dx = dx; }
+            }
+            pan_finished(dx, dy, vx, vy) => {
+                root.right_edge_active = false;
+                root.right_edge_dx = 0px;
+                if (dx < -56px) {
+                    root.back_clicked();
+                }
+            }
+            pan_cancelled => {
+                root.right_edge_active = false;
+                root.right_edge_dx = 0px;
+            }
         }
     }
 
@@ -1972,7 +2045,12 @@ export component VideoDetailView inherits Rectangle {
         fab_touch := TouchArea {
             clicked => {
                 root.reply_target = "";
+                root.reply_target_rpid = "";
+                root.comment_status = "";
                 root.reply_panel_open = true;
+                if !root.logged_in {
+                    root.request_login();
+                }
             }
         }
     }
@@ -1996,6 +2074,7 @@ export component VideoDetailView inherits Rectangle {
             clicked => {
                 root.reply_panel_open = false;
                 root.reply_target = "";
+                root.reply_target_rpid = "";
             }
         }
 
@@ -2065,6 +2144,7 @@ export component VideoDetailView inherits Rectangle {
                         clicked => {
                             root.reply_panel_open = false;
                             root.reply_target = "";
+                            root.reply_target_rpid = "";
                             root.reply_input_focused = false;
                         }
                     }

@@ -35,6 +35,8 @@ static POLLING: AtomicBool = AtomicBool::new(false);
 static POLL_GEN: AtomicU64 = AtomicU64::new(0);
 /// 用户头像下载完成后回填用的代数，避免旧请求覆盖新头像
 static FACE_GEN: AtomicU64 = AtomicU64::new(0);
+/// 登录态变更代数：扫码登录成功、退出登录、restore 应用登录态时递增，用于拦截晚到的 restore 校验
+static AUTH_GEN: AtomicU64 = AtomicU64::new(0);
 
 /// 全局窗口弱引用。
 ///
@@ -120,7 +122,6 @@ pub fn restore(client: bli_protocol::BiliClient) {
     }
 
     let mut a = Auth::from_cookie_string(&cookie);
-    // 恢复登录态时把账号绑定的 buvid 一起还原
     if a.mid > 0 {
         a.buvid = ensure_account_buvid(a.mid);
     }
@@ -135,15 +136,13 @@ pub fn restore(client: bli_protocol::BiliClient) {
         a.mid
     ));
 
-    // ★ 先把 cookie 装进 client，再去网络校验。
-    //
-    // 原来只在 fetch_nav 成功之后才 set_auth —— 那意味着启动后
-    // 的头 1~2 秒里所有请求都是**游客身份**。用户如果在这个窗口内
-    // 点进视频，playurl 就按游客下发，清晰度只有 360P/480P。
-    //
-    // 现在先装上：cookie 万一已失效，fetch_nav 会失败并把它清掉，
-    // 代价只是这一次请求白带了 cookie，不影响正确性。
+    // 立即同步装进 client + AUTH，保证启动后 0~2 秒内 playurl/评论立刻就是登录态
+    //（旧代码只 set 了 client 没设 AUTH，导致窗口期内 post_comment / is_logged_in 以为未登录）
     client.set_auth(Some(a.clone()));
+    if let Ok(mut g) = AUTH.lock() {
+        *g = Some(a.clone());
+    }
+    let restore_gen = AUTH_GEN.fetch_add(1, Ordering::SeqCst) + 1;
 
     let client_for_check = client.clone();
     std::thread::spawn(move || {
@@ -152,7 +151,10 @@ pub fn restore(client: bli_protocol::BiliClient) {
             .build()
         {
             Ok(rt) => rt,
-            Err(_) => return,
+            Err(e) => {
+                crate::mxprobe::log_public(&format!("[Login] restore 运行时创建失败: {e}"));
+                return;
+            }
         };
 
         rt.block_on(async {
@@ -166,43 +168,61 @@ pub fn restore(client: bli_protocol::BiliClient) {
 
             match auth::fetch_nav(&http, &mut a).await {
                 Ok(()) => {
+                    // 若校验期间用户已扫码登录新账号或主动退出，直接丢弃这份旧校验结果
+                    if AUTH_GEN.load(Ordering::SeqCst) != restore_gen
+                        || crate::settings::get_string(KEY_COOKIE) != cookie
+                    {
+                        crate::mxprobe::log_public("[Login] restore 校验晚到，登录态已变更，忽略旧结果");
+                        return;
+                    }
+
                     crate::mxprobe::log_public(&format!(
                         "[Login] 登录态有效: {} (LV{}) —— 回填 UI",
                         a.uname, a.level
                     ));
 
-                    // 这个账号的 buvid 如果是刚分配的，激活一次。
-                    //
-                    // 激活让服务端把这个 buvid 标记为"真实设备"。
-                    // 不做的话推荐引擎会把它当成来路不明的字符串，
-                    // 画像照样算不准（见 api::ACTIVATE_BUVID 的注释）。
                     let akey = format!("authbuvid_activated.{}", a.mid);
                     if !crate::settings::get_bool(&akey, false) {
-                        match client_for_check.activate_buvid().await {
-                            Ok(()) => {
-                                crate::settings::set_bool(&akey, true);
-                                crate::mxprobe::log_public(&format!(
-                                    "[Buvid] 账号 {} 的 buvid 已激活",
-                                    a.mid
-                                ));
-                            }
-                            Err(e) => {
-                                crate::mxprobe::log_public(&format!("[Buvid] 激活失败: {e}"));
-                            }
-                        }
+                        let _ = client_for_check.activate_buvid().await;
+                        crate::settings::set_bool(&akey, true);
                     }
 
-                    persist_and_apply(a, client_for_check);
+                    if AUTH_GEN.load(Ordering::SeqCst) == restore_gen {
+                        AUTH_GEN.fetch_add(1, Ordering::SeqCst);
+                        persist_and_apply(a, client_for_check);
+                    }
                 }
                 Err(e) => {
+                    // 同样校验代数与 cookie 未变：绝不删掉刚登录的新账号 cookie
+                    if AUTH_GEN.load(Ordering::SeqCst) != restore_gen
+                        || crate::settings::get_string(KEY_COOKIE) != cookie
+                    {
+                        return;
+                    }
                     let err_str = e.to_string();
                     if err_str.contains("未登录") || err_str.contains("-101") {
                         crate::mxprobe::log_public(&format!("[Login] 登录态已确认失效（{e}），清除"));
                         crate::settings::remove(KEY_COOKIE);
                         client_for_check.set_auth(None);
+                        if let Ok(mut g) = AUTH.lock() {
+                            *g = None;
+                        }
+                        AUTH_GEN.fetch_add(1, Ordering::SeqCst);
+                        if let Some(w) = global_window() {
+                            let _ = w.upgrade_in_event_loop(|win| {
+                                win.set_logged_in(false);
+                                win.set_login_name("".into());
+                                win.set_login_face_url("".into());
+                                win.set_user_face(Image::default());
+                            });
+                        }
+                        crate::player::reload_comments(client_for_check, crate::player::current_bvid());
                     } else {
                         crate::mxprobe::log_public(&format!("[Login] 校验网络抖动（{e}），保留本地凭据继续使用"));
-                        persist_and_apply(a, client_for_check);
+                        if AUTH_GEN.load(Ordering::SeqCst) == restore_gen {
+                            AUTH_GEN.fetch_add(1, Ordering::SeqCst);
+                            persist_and_apply(a, client_for_check);
+                        }
                     }
                 }
             }
@@ -364,11 +384,16 @@ pub fn start(window: &AppWindow, client: bli_protocol::BiliClient) {
             let qr = match auth::qrcode_generate(&http).await {
                 Ok(q) => q,
                 Err(e) => {
-                    finish(gen);
-                    report(&w_weak, format!("获取二维码失败: {e}"));
+                    if POLL_GEN.load(Ordering::SeqCst) == gen {
+                        finish(gen);
+                        report(&w_weak, format!("获取二维码失败: {e}"));
+                    }
                     return;
                 }
             };
+            if POLL_GEN.load(Ordering::SeqCst) != gen {
+                return;
+            }
 
             crate::mxprobe::log_public(&format!(
                 "[Login] 二维码已获取 key={}…",
@@ -381,6 +406,9 @@ pub fn start(window: &AppWindow, client: bli_protocol::BiliClient) {
             {
                 let w = w_weak.clone();
                 let _ = w.upgrade_in_event_loop(move |win| {
+                    if POLL_GEN.load(Ordering::SeqCst) != gen {
+                        return;
+                    }
                     if let Some((side, data)) = bitmap {
                         let buf =
                             SharedPixelBuffer::<Rgba8Pixel>::clone_from_slice(&data, side, side);
@@ -409,17 +437,26 @@ pub fn start(window: &AppWindow, client: bli_protocol::BiliClient) {
                     return;
                 }
 
-                match auth::qrcode_poll(&http, &qr.key).await {
+                let poll_res = auth::qrcode_poll(&http, &qr.key).await;
+                if POLL_GEN.load(Ordering::SeqCst) != gen {
+                    return;
+                }
+                match poll_res {
                     Ok(PollState::Waiting) => {}
                     Ok(PollState::Scanned) => {
                         let w = w_weak.clone();
-                        let _ = w.upgrade_in_event_loop(|win| {
-                            win.set_login_status("已扫码，请在手机上确认".into());
+                        let _ = w.upgrade_in_event_loop(move |win| {
+                            if POLL_GEN.load(Ordering::SeqCst) == gen {
+                                win.set_login_status("已扫码，请在手机上确认".into());
+                            }
                         });
                     }
                     Ok(PollState::Expired) => {
                         let w = w_weak.clone();
-                        let _ = w.upgrade_in_event_loop(|win| {
+                        let _ = w.upgrade_in_event_loop(move |win| {
+                            if POLL_GEN.load(Ordering::SeqCst) != gen {
+                                return;
+                            }
                             win.set_login_status("二维码已过期，请刷新".into());
                             win.set_login_qr_loading(false);
                         });
@@ -428,12 +465,21 @@ pub fn start(window: &AppWindow, client: bli_protocol::BiliClient) {
                         return;
                     }
                     Ok(PollState::Success(mut a)) => {
+                        if POLL_GEN.load(Ordering::SeqCst) != gen {
+                            return;
+                        }
                         // 补齐昵称/头像/等级：poll 只给 cookie，不给用户信息
                         if let Err(e) = auth::fetch_nav(&http, &mut a).await {
                             crate::mxprobe::log_public(&format!(
                                 "[Login] 拿 cookie 成功但 nav 失败（{e}），仍按已登录处理"
                             ));
                         }
+                        // fetch_nav 期间用户可能已点「关闭」或「退出登录」：再查一次代数，防死灰复燃
+                        if POLL_GEN.load(Ordering::SeqCst) != gen {
+                            crate::mxprobe::log_public("[Login] 登录轮询期间已被取消/退出，丢弃本次登录结果");
+                            return;
+                        }
+                        AUTH_GEN.fetch_add(1, Ordering::SeqCst);
 
                         // 先清掉"生成中"：否则登录成功了面板还停在 loading 态，
                         // 用户看到的就是"扫完了没反应"。
@@ -497,6 +543,7 @@ pub fn cancel() {
 /// 退出登录。
 pub fn logout(window: &AppWindow, client: bli_protocol::BiliClient) {
     cancel();
+    AUTH_GEN.fetch_add(1, Ordering::SeqCst);
 
     crate::settings::remove(KEY_COOKIE);
     crate::settings::remove(KEY_MID);
@@ -575,7 +622,11 @@ pub fn post_comment(
             .build()
         {
             Ok(rt) => rt,
-            Err(_) => return,
+            Err(e) => {
+                finish_sending(&w_weak);
+                report_comment(&w_weak, format!("创建运行时失败: {e}"));
+                return;
+            }
         };
 
         rt.block_on(async {
@@ -585,7 +636,7 @@ pub fn post_comment(
             {
                 Ok(c) => c,
                 Err(e) => {
-                    report(&w_weak, format!("网络错误: {e}"));
+                    report_comment(&w_weak, format!("网络错误: {e}"));
                     finish_sending(&w_weak);
                     return;
                 }
@@ -602,6 +653,7 @@ pub fn post_comment(
                         // 发完自动关面板，回到评论区
                         win.set_reply_panel_open(false);
                         win.set_reply_target("".into());
+                        win.set_reply_target_rpid("".into());
                     });
 
                     // 关键：发完自动切到「最新」再重拉。
@@ -619,11 +671,7 @@ pub fn post_comment(
                 Err(e) => {
                     crate::mxprobe::log_public(&format!("[Comment] 发送失败: {e}"));
                     let msg = format!("发送失败: {e}");
-                    let w = w_weak.clone();
-                    let _ = w.upgrade_in_event_loop(move |win| {
-                        win.set_comment_sending(false);
-                        win.set_comment_status(msg.as_str().into());
-                    });
+                    report_comment(&w_weak, msg);
                 }
             }
         });
@@ -634,6 +682,15 @@ fn finish_sending(w: &slint::Weak<AppWindow>) {
     let w = w.clone();
     let _ = w.upgrade_in_event_loop(|win| {
         win.set_comment_sending(false);
+    });
+}
+
+fn report_comment(w: &slint::Weak<AppWindow>, msg: String) {
+    crate::mxprobe::log_public(&format!("[Comment] {msg}"));
+    let w = w.clone();
+    let _ = w.upgrade_in_event_loop(move |win| {
+        win.set_comment_sending(false);
+        win.set_comment_status(msg.as_str().into());
     });
 }
 

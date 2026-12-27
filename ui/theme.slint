@@ -92,9 +92,8 @@ export struct RelatedVideoData {
 
 /// 评论区单条评论数据
 export struct CommentItemData {
-    /// 评论 rpid。回复别人时要把它作为 root/parent 传给 reply/add。
-    /// UI 不显示，只用来精确定位 —— 昵称会重名，rpid 不会。
-    rpid: int,
+    /// 评论 rpid（64 位十进制字符串，绝不能用 32 位 int —— 线上 rpid 已超 3200 亿）。
+    rpid: string,
     user_name: string,
     user_face: image,
     content: string,

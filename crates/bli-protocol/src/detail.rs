@@ -65,7 +65,8 @@ impl VideoDetail {
 
     pub fn pubdate_str(&self) -> String {
         // 简单将时间戳转为大致日期表达，避免引入 chrono 重型依赖
-        let secs = self.pubdate;
+        // 加东八区偏移（UTC+8），否则北京时间凌晨 0~8 点发布的视频日期会早一天
+        let secs = self.pubdate + 8 * 3600;
         if secs <= 0 {
             return String::new();
         }
@@ -296,7 +297,11 @@ pub fn parse_reply_public(r: &serde_json::Value, owner_mid: u64) -> CommentItem 
 
 fn parse_reply(r: &serde_json::Value, owner_mid: u64) -> CommentItem {
     let member = &r["member"];
-    let mid = member["mid"].as_u64().unwrap_or(0);
+    // 实测线上 member.mid 是 JSON 字符串（如 "266952687"），as_u64() 恒为 None！
+    let mid = member["mid"]
+        .as_u64()
+        .or_else(|| member["mid"].as_str().and_then(|s| s.trim().parse::<u64>().ok()))
+        .unwrap_or(0);
 
     let vip_status = member["vip"]["vipStatus"].as_u64().unwrap_or(0);
     let vip_type = member["vip"]["vipType"].as_u64().unwrap_or(0);

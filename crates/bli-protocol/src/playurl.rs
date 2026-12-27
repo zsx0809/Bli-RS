@@ -52,6 +52,44 @@ impl Track {
         self.urls.first().map(|s| s.as_str())
     }
 
+    /// 全部候选下载地址：主地址、官方备用地址，以及同源替换域名的额外国内 CDN 镜像。
+    ///
+    /// 为什么额外加同源镜像：B 站 playurl 给的 `backupUrl` 经常是
+    /// `upos-hz-mirrorakam.akamaized.net`（Akamai 海外节点，国内访问经常 403 或限速），
+    /// 而 DASH 签名参数（`e`, `upsig`, `uparams`…）不绑定主机名。
+    /// 实测把 Akamai URL 的主机名换成 `upos-sz-mirrorcosov.bilivideo.com` /
+    /// `upos-sz-mirrorali.bilivideo.com` 后同样返回 206。多给两条国内线路，
+    /// 连播切视频遇到某个节点抽风时秒切备用线路，不再卡在封面。
+    pub fn candidate_urls(&self) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        for u in &self.urls {
+            if u.is_empty() || out.iter().any(|x| x == u) {
+                continue;
+            }
+            out.push(u.clone());
+        }
+        // 为每个非 bilivideo 主域名的候选补充同源国内镜像
+        let mut extras = Vec::new();
+        for u in &out {
+            if !u.contains("bilivideo.com") {
+                for mirror in [
+                    "https://upos-sz-mirrorcosov.bilivideo.com",
+                    "https://upos-sz-mirrorali.bilivideo.com",
+                ] {
+                    if let Some(pos) = u.find(".com/").or_else(|| u.find(".net/")) {
+                        let tail = &u[pos + 5..];
+                        let cand = format!("{mirror}{tail}");
+                        if !out.contains(&cand) && !extras.contains(&cand) {
+                            extras.push(cand);
+                        }
+                    }
+                }
+            }
+        }
+        out.extend(extras);
+        out
+    }
+
     /// 是否是 AVC（H.264）。
     ///
     /// 优先选 AVC 而不是 HEVC：AVC 的硬解支持面广得多，
@@ -129,10 +167,23 @@ impl DashPlayInfo {
     /// 找不到该 id 就返回 None，由调用方回退到 `pick_video(Some(max))`。
     /// 这样"用户选了 1080P 但账号无权限"时会自动降级，而不是黑屏。
     pub fn pick_video_by_id(&self, qid: u64) -> Option<&Track> {
-        self.video
+        if let Some(exact) = self
+            .video
             .iter()
             .filter(|t| t.id == qid && t.primary_url().is_some())
             .max_by_key(|t| (t.is_avc(), t.bandwidth))
+        {
+            return Some(exact);
+        }
+        let cap = match qid {
+            127 => 4320,
+            126 | 125 | 120 => 2160,
+            116 | 112 | 80 => 1080,
+            74 | 64 => 720,
+            32 => 480,
+            _ => 360,
+        };
+        self.pick_video(Some(cap))
     }
 
     /// 当前可用的清晰度档位，从高到低去重。
@@ -172,19 +223,22 @@ impl BiliClient {
     ///
     /// `cid` 来自视频详情接口；`bvid` 与 `aid` 二选一即可（这里用 bvid）。
     pub async fn play_url(&self, bvid: &str, cid: u64) -> Result<DashPlayInfo> {
+        self.play_url_with_qn(bvid, cid, 127).await
+    }
+
+    /// 按期望清晰度请求播放地址（`qn` 传 0 或 127 表示请求最高可用清晰度）。
+    ///
+    /// 之前固定写死 `qn=127`：当用户手动选择 720P/64 时，接口只下发最高档 127 的 URL，
+    /// 切清晰度实际上切了个寂寞。现在按目标档位传入 qn，服务端才会下发对应档位。
+    pub async fn play_url_with_qn(&self, bvid: &str, cid: u64, qn: u64) -> Result<DashPlayInfo> {
         let mut params = BTreeMap::new();
         params.insert("bvid".into(), bvid.to_string());
         params.insert("cid".into(), cid.to_string());
-        // qn=127 请求最高清晰度；实际返回哪条由 fnval + 账号权限决定
-        params.insert("qn".into(), "127".into());
+        let qn_val = if qn == 0 { 127 } else { qn };
+        params.insert("qn".into(), qn_val.to_string());
         params.insert("fnval".into(), api::FNVAL_DASH_ALL.to_string());
         params.insert("fnver".into(), "0".into());
         params.insert("fourk".into(), "1".into());
-        // 未登录也想拿到 1080P —— B 站对 try_look 有宽松处理
-        params.insert("try_look".into(), "1".into());
-        // 这两个是 Web 播放器的埋点参数，缺了可能被风控
-        params.insert("gaia_source".into(), "pre-load".into());
-        params.insert("isGaiaAvoided".into(), "true".into());
         params.insert("web_location".into(), "1315873".into());
 
         let json = self.get_signed(api::PLAY_URL, params).await?;

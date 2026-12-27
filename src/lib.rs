@@ -1,5 +1,10 @@
 pub use slint::ComponentHandle;
 
+pub fn bli_stream_ua() -> &'static str {
+    bli_protocol::api::STREAM_UA
+}
+
+
 pub mod android_window;
 pub mod cache;
 pub mod cover;
@@ -478,6 +483,20 @@ fn android_main(app: slint::android::AndroidApp) {
         });
     }
 
+    // 播放失败后点击重试：重新拉起当前 bvid
+    {
+        let weak = main_window.as_weak();
+        main_window.on_retry_play(move || {
+            if let Some(w) = weak.upgrade() {
+                let bvid = w.get_current_detail().bvid.to_string();
+                if !bvid.is_empty() {
+                    let auto = w.get_auto_play() || !w.get_awaiting_play();
+                    player::play(w.as_weak(), bvid, auto);
+                }
+            }
+        });
+    }
+
     // 点赞
     {
         let weak = main_window.as_weak();
@@ -618,12 +637,17 @@ fn android_main(app: slint::android::AndroidApp) {
                 }
                 let aid = player::current_aid();
                 let bvid = player::current_bvid();
-                // 回复目标：UI 只记昵称，真正的 rpid 由 player 侧按昵称反查
                 let target = w.get_reply_target().to_string();
                 let (root, parent) = if target.is_empty() {
                     (0, 0)
                 } else {
-                    player::resolve_reply_target(&target)
+                    // 直接用评论行携带的 64 位 rpid（不再按昵称反查，昵称会重名且 rpid 超 i32）
+                    let parsed = w.get_reply_target_rpid().trim().parse::<u64>().unwrap_or(0);
+                    if parsed == 0 {
+                        w.set_comment_status("回复目标已失效（评论列表已刷新），请重新点「回复」".into());
+                        return;
+                    }
+                    (parsed, parsed)
                 };
                 login::post_comment(&w, c.clone(), aid, bvid, text, root, parent);
             });
@@ -635,6 +659,7 @@ fn android_main(app: slint::android::AndroidApp) {
             main_window.on_comment_reply_cancel(move || {
                 if let Some(w) = weak.upgrade() {
                     w.set_reply_target("".into());
+                    w.set_reply_target_rpid("".into());
                     w.set_comment_status("".into());
                 }
             });
@@ -657,21 +682,7 @@ fn android_main(app: slint::android::AndroidApp) {
         }
     }
 
-    // 评论按钮的「回复」：记下目标昵称，UI 侧已改成回复模式
-    {
-        let weak = main_window.as_weak();
-        main_window.on_comment_reply_clicked(move |name, time| {
-            crate::mxprobe::log_public(&format!("[Comment] 点回复 -> {name} ({time})"));
-            if let Some(w) = weak.upgrade() {
-                w.set_reply_target(name.clone());
-                w.set_comment_status("".into());
-                // 关键：点"回复"要把输入面板调出来。
-                // 上一版只设置昵称、不展开面板，用户点了回复什么都没发生。
-                w.set_logged_in(crate::login::is_logged_in());
-                w.set_reply_panel_open(true);
-            }
-        });
-    }
+
 
     // 首屏推荐流：真实数据。
     // fresh_idx=0 表示首次进入（语义见 bli_protocol::recommend）。

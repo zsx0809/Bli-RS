@@ -210,6 +210,36 @@ export component AppWindow inherits Window {
         root.exit_detail_view();
     }
 
+    // 详情页统一分层返回：先消费内部弹层/键盘/全屏，都关完了才退出详情页
+    function detail_back() {
+        if (root.app_mode == 1) {
+            // 1. 回复面板（关闭即销毁聚焦 TextInput，软键盘随之收起）
+            if (root.reply_panel_open) {
+                root.reply_panel_open = false;
+                root.reply_target = "";
+                root.reply_target_rpid = "";
+                root.comment_reply_cancel();
+                return;
+            }
+            // 2. 清晰度 / 设置面板
+            if (root.detail_show_quality_panel) {
+                root.detail_show_quality_panel = false;
+                return;
+            }
+            if (root.detail_show_settings_panel) {
+                root.detail_show_settings_panel = false;
+                return;
+            }
+            // 3. 全屏 -> 退出全屏回详情页
+            if (root.is_fullscreen) {
+                root.is_fullscreen = false;
+                root.player_fullscreen_changed(false);
+                return;
+            }
+        }
+        root.leave_detail();
+    }
+
     // 0 = 推荐主页, 1 = 视频详情播放页, 2 = 搜索页
     in-out property <int> app_mode: 0;
     /// 详情页关闭后回到哪个页面（0 = 首页推荐，2 = 搜索页保留搜索结果）
@@ -280,6 +310,9 @@ export component AppWindow inherits Window {
     in-out property <string> comment_status: "";
     in-out property <bool> comment_sending: false;
     in-out property <string> reply_target: "";
+    in-out property <string> reply_target_rpid: "";
+    in-out property <bool> detail_show_settings_panel: false;
+    in-out property <bool> detail_show_quality_panel: false;
     /// 回复面板是否展开。点 FAB 或点某条评论的"回复"都置 true。
     in-out property <bool> reply_panel_open: false;
     callback comment_submit();
@@ -308,7 +341,7 @@ export component AppWindow inherits Window {
     callback player_brightness(float);
     callback player_volume(float);
     callback player_toggle_play();
-    callback comment_reply_clicked(string, string);
+    callback retry_play();
     callback auto_play_changed(bool);
 
     // 注意：这里刻意**不用** `changed auto_play` 去触发持久化。
@@ -412,12 +445,16 @@ export component AppWindow inherits Window {
             let is_back = event.text == Key.Back || event.text == Key.Escape;
             // 抽屉优先：ESC / 返回都先关抽屉
             if (root.drawer_open && is_back) {
+                if (root.show_login) {
+                    root.show_login = false;
+                    root.cancel_login();
+                }
                 root.drawer_open = false;
                 root.drawer_changed();
                 accept
             } else if (root.app_mode == 1 && is_back) {
-                // 详情页：回到来源页（首页或搜索结果）
-                root.leave_detail();
+                // 详情页：先逐层关闭全屏/面板/回复键盘，再回来源页
+                root.detail_back();
                 accept
             } else if (root.app_mode == 2 && is_back) {
                 // 搜索页：键盘开着先收键盘，键盘已关再退出搜索页
@@ -594,26 +631,29 @@ export component AppWindow inherits Window {
         refresh_log_clicked => { root.refresh_log(); }
         clear_log_clicked => { root.clear_log(); }
         back_clicked => {
-            root.leave_detail();
+            root.detail_back();
+        }
+        retry_play => {
+            root.retry_play();
         }
         like_clicked => { root.toggle_like(); }
         coin_clicked => { root.toggle_coin(); }
         fav_clicked => { root.toggle_fav(); }
         related_selected(bvid) => { root.play_video(bvid); }
-        reply_clicked(name, t) => {
-            root.comment_reply_clicked(name, t);
-        }
 
         // 评论输入
         logged_in: root.logged_in;
         comment_text <=> root.comment_text;
-        comment_status: root.comment_status;
-        comment_sending: root.comment_sending;
+        comment_status <=> root.comment_status;
+        comment_sending <=> root.comment_sending;
         reply_target <=> root.reply_target;
+        reply_target_rpid <=> root.reply_target_rpid;
         comment_submit => { root.comment_submit(); }
         comment_cancel_reply => { root.comment_reply_cancel(); }
         request_login => { root.request_login(); }
         reply_panel_open <=> root.reply_panel_open;
+        show_settings_panel <=> root.detail_show_settings_panel;
+        show_quality_panel <=> root.detail_show_quality_panel;
         comments_loading_more: root.comments_loading_more;
         comments_has_more <=> root.comments_has_more;
         comments_total <=> root.comments_total;
@@ -622,11 +662,11 @@ export component AppWindow inherits Window {
         change_comment_sort(mode) => { root.change_comment_sort(mode); }
 
         // 播放设置二级菜单
-        set_auto_next: root.set_auto_next;
-        set_loop_single: root.set_loop_single;
-        set_loop_list: root.set_loop_list;
-        set_pause_at_end: root.set_pause_at_end;
-        set_audio_only: root.set_audio_only;
+        set_auto_next <=> root.set_auto_next;
+        set_loop_single <=> root.set_loop_single;
+        set_loop_list <=> root.set_loop_list;
+        set_pause_at_end <=> root.set_pause_at_end;
+        set_audio_only <=> root.set_audio_only;
         setting_changed(key, val) => {
             root.setting_changed(key, val);
         }
@@ -637,10 +677,10 @@ export component AppWindow inherits Window {
         quality_selected(idx) => { root.quality_selected(idx); }
 
         // 播放交互 → Rust。0.0~1.0 归一化值，具体落地在 player 模块。
-        awaiting_play: root.awaiting_play;
-        playback_started: root.playback_started;
+        awaiting_play <=> root.awaiting_play;
+        playback_started <=> root.playback_started;
         auto_play: root.auto_play;
-        paused: root.play_paused;
+        paused <=> root.play_paused;
         is_fullscreen <=> root.is_fullscreen;
         toggle_fullscreen => {
             root.is_fullscreen = !root.is_fullscreen;
@@ -648,7 +688,7 @@ export component AppWindow inherits Window {
         }
         time_total: root.play_time_total;
         time_current: root.play_time_current;
-        progress: root.play_progress;
+        progress <=> root.play_progress;
 
         seek_to(frac) => { root.player_seek(frac); }
         seek_by(secs) => { root.player_seek_by(secs); }

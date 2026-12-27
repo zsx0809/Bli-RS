@@ -716,6 +716,10 @@ fn apply_outcome(window: &slint::Weak<AppWindow>, outcome: PageOutcome, is_more:
             let mut fresh: Vec<SearchUser> = Vec::new();
             {
                 let mut s = lock_session();
+                if !is_more {
+                    s.next_page = 1;
+                }
+                s.next_page = s.next_page.max(1) + 1;
                 for item in page.items {
                     if s.seen_mids.insert(item.mid) {
                         fresh.push(item);

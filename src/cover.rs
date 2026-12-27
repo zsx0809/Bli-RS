@@ -45,14 +45,33 @@ pub fn thumbnail_url(raw: &str) -> String {
         raw.to_string()
     };
 
-    // 已经带 @ 尺寸后缀就不动它
-    if https.contains('@') {
+    // 只检查路径部分（去掉 ?query）是否已有 @ 尺寸后缀，避免 query 里的 @ 误判
+    let path_part = https.split('?').next().unwrap_or(&https);
+    if path_part.contains('@') {
         return https;
     }
 
     // 480w_270h_1c: 宽 480、高 270（16:9）、1c 裁切填满
     // webp 比 jpg 再省 30% 左右，Android 4.0+ 全部支持
     format!("{https}@480w_270h_1c.webp")
+}
+
+/// UP 主头像专用方图缩略图：240x240 居中裁切。
+/// 不能用 16:9 的封面后缀（会把正方形头像上下裁成横幅，再二次裁切只剩中间一条）。
+pub fn avatar_thumbnail_url(raw: &str) -> String {
+    if raw.is_empty() {
+        return String::new();
+    }
+    let https = if let Some(rest) = raw.strip_prefix("http://") {
+        format!("https://{rest}")
+    } else {
+        raw.to_string()
+    };
+    let path_part = https.split('?').next().unwrap_or(&https);
+    if path_part.contains('@') {
+        return https;
+    }
+    format!("{https}@240w_240h_1c.webp")
 }
 
 /// 在后台线程下载并解码一批封面，每张解码完就通过 channel 送回。
@@ -115,13 +134,15 @@ pub fn spawn_cover_loader(items: Vec<(String, String)>, tx: Sender<DecodedCover>
                         return;
                     };
 
-                    // ---- 先看磁盘缓存 ----
+                    // ---- 先看磁盘缓存（解码失败立即删除坏文件并继续联网重下，绝不卡死在坏缓存上） ----
                     let cache_path = cache_file(&bvid);
                     if let Ok(bytes) = std::fs::read(&cache_path) {
                         if let Some(d) = decode_and_pack(bvid.clone(), &bytes) {
                             let _ = tx.send(d);
+                            return;
                         }
-                        return;
+                        log::warn!("封面 {bvid}: 本地缓存损坏，删除后重新下载");
+                        let _ = std::fs::remove_file(&cache_path);
                     }
 
                     let target = thumbnail_url(&url);
@@ -129,11 +150,11 @@ pub fn spawn_cover_loader(items: Vec<(String, String)>, tx: Sender<DecodedCover>
                         return;
                     }
 
-                    // B 站 CDN 有防盗链：不带 Referer 返回 403
+                    // B 站 CDN 有防盗链：不带 Referer 返回 403；UA 换成现代 Chrome 防新版防盗链拦截
                     let Ok(resp) = client
                         .get(&target)
                         .header("referer", "https://www.bilibili.com")
-                        .header("user-agent", UA)
+                        .header("user-agent", crate::bli_stream_ua())
                         .send()
                         .await
                     else {
@@ -141,17 +162,28 @@ pub fn spawn_cover_loader(items: Vec<(String, String)>, tx: Sender<DecodedCover>
                         return;
                     };
 
+                    if !resp.status().is_success() {
+                        log::warn!("封面 {bvid}: HTTP {}，跳过", resp.status());
+                        return;
+                    }
+
                     let Ok(bytes) = resp.bytes().await else {
                         log::warn!("封面 {bvid}: 读取响应体失败");
                         return;
                     };
 
-                    // 落盘原始压缩字节（约 28KB），下次直接命中
-                    let _ = std::fs::write(&cache_path, &bytes);
-
-                    let Some(decoded) = decode_and_pack(bvid, &bytes) else {
+                    // 必须先解码成功再落盘！旧版先写盘导致 404 错误页文本被存成封面永久损坏
+                    let Some(decoded) = decode_and_pack(bvid.clone(), &bytes) else {
+                        log::warn!("封面 {bvid}: 下载内容非有效图片，不写缓存");
                         return;
                     };
+
+                    let tmp_path = cache_path.with_extension("img.tmp");
+                    if std::fs::write(&tmp_path, &bytes).is_ok() {
+                        let _ = std::fs::rename(&tmp_path, &cache_path);
+                    } else {
+                        let _ = std::fs::remove_file(&tmp_path);
+                    }
                     let _ = tx.send(decoded);
                 }));
             }
@@ -167,8 +199,8 @@ pub fn spawn_cover_loader(items: Vec<(String, String)>, tx: Sender<DecodedCover>
     });
 }
 
-pub const UA: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) \
-AppleWebKit/605.1.15 (KHTML, like Gecko) Version/15.2 Safari/605.1.15";
+pub const UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) \
+AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 
 /// 封面磁盘缓存路径：`<cacheDir>/covers/<bvid>.img`
 fn cache_file(bvid: &str) -> std::path::PathBuf {

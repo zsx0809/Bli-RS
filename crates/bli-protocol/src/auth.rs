@@ -402,53 +402,75 @@ pub async fn reply_add(
 ///
 /// sort: 0 = 按时间，1 = 按热度。
 pub async fn comments_page(
-    client: &reqwest::Client,
+    bili_client: &crate::client::BiliClient,
     auth: Option<&Auth>,
     aid: u64,
     sort: u32,
     pn: u32,
     next_offset: &str,
 ) -> Result<serde_json::Value> {
+    let client = bili_client.raw_http();
     let logged_in = auth.map(|a| a.is_logged_in()).unwrap_or(false);
 
-    let (path, params): (&str, Vec<(&str, String)>) = if logged_in {
+    let (url, use_login_cookie): (String, bool) = if logged_in {
+        let qs = [
+            ("oid", aid.to_string()),
+            ("type", "1".to_string()),
+            ("sort", sort.to_string()),
+            ("pn", pn.to_string()),
+            ("ps", "20".to_string()),
+        ]
+        .iter()
+        .map(|(k, v)| format!("{k}={v}"))
+        .collect::<Vec<_>>()
+        .join("&");
         (
-            "/x/v2/reply",
-            vec![
-                ("oid", aid.to_string()),
-                ("type", "1".to_string()),
-                ("sort", sort.to_string()),
-                ("pn", pn.to_string()),
-                ("ps", "20".to_string()),
-            ],
+            format!("{}{}?{qs}", api::API_BASE_URL, "/x/v2/reply"),
+            true,
         )
     } else {
-        // 未登录走 wbi/main，分页靠 pagination_str 偏移。
-        // 首页给空 offset，下一页的 offset 在
-        // data.cursor.pagination_reply.next_offset 里。
-        let offset = next_offset.replace('"', "\\\"");
+        // 未登录走 wbi/main，**必须带 WBI 签名**（否则恒返回 -403 访问权限不足）。
+        // mode: 3=热门，2=最新。
+        // 注意：签名后**不要带 buvid3 cookie** —— 实测带 buvid3 时服务端只给 3 条且
+        // is_end=true 禁止翻页；不带 cookie 则正常给 20 条/页并支持游标翻页。
+        let mut params = std::collections::BTreeMap::new();
+        params.insert("oid".into(), aid.to_string());
+        params.insert("type".into(), "1".to_string());
+        params.insert("mode".into(), if sort == 0 { "2" } else { "3" }.into());
+        params.insert("web_location".into(), "1315875".into());
+        params.insert(
+            "pagination_str".into(),
+            serde_json::json!({ "offset": next_offset }).to_string(),
+        );
+        let key = bili_client.mixin_key().await?;
+        crate::wbi::sign_with_key(&mut params, &key);
+        let qs = params
+            .iter()
+            .map(|(k, v)| {
+                format!(
+                    "{}={}",
+                    crate::wbi::urlencode_pub(k),
+                    crate::wbi::urlencode_pub(v)
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("&");
         (
-            "/x/v2/reply/wbi/main",
-            vec![
-                ("oid", aid.to_string()),
-                ("type", "1".to_string()),
-                ("mode", "3".to_string()),
-                ("pagination_str", format!("{{\"offset\":\"{offset}\"}}")),
-            ],
+            format!("{}{}?{qs}", api::API_BASE_URL, "/x/v2/reply/wbi/main"),
+            false,
         )
     };
-
-    let url = format!("{}{path}", api::API_BASE_URL);
 
     let mut req = client
         .get(&url)
         .header("user-agent", api::BROWSER_UA_PC)
-        .header("referer", api::REFERER)
-        .query(&params);
+        .header("referer", api::REFERER);
 
-    if let Some(a) = auth {
-        if a.is_logged_in() {
-            req = req.header("cookie", &a.cookie);
+    if use_login_cookie {
+        if let Some(a) = auth {
+            if a.is_logged_in() {
+                req = req.header("cookie", &a.cookie);
+            }
         }
     }
 

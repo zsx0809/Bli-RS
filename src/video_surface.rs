@@ -170,7 +170,7 @@ let _ = env.call_method(&sv, "setVisibility", "(I)V", &[JValue::Int(0)]);
     /// 时序很重要：Surface 要等 SurfaceView 真正 attach 到窗口后才有值。
     /// 刚 addView 完立刻 getHolder().getSurface() 通常拿到的是 invalid surface。
     /// 所以要轮询等它 isValid()。
-    pub fn acquire_native_window() -> Option<*mut c_void> {
+    pub fn acquire_native_window() -> Option<crate::video_decoder::NativeWindowRef> {
         let vm = android_window::java_vm()?;
         let mut env = vm.attach_current_thread().ok()?;
         let sv = SURFACE_VIEW.get()?;
@@ -178,11 +178,7 @@ let _ = env.call_method(&sv, "setVisibility", "(I)V", &[JValue::Int(0)]);
         // SurfaceView.getHolder() 返回的是接口 SurfaceHolder。
         // JNI 的 GetMethodID 会沿父类链 + 接口查找，所以这里能调通。
         // （曾误以为要换 getSurfaceHolder()，但 SurfaceView 并没有这个方法。）
-        let vis = env
-            .call_method(sv.as_obj(), "getVisibility", "()I", &[])
-            .and_then(|v| v.i())
-            .unwrap_or(-1);
-        crate::mxprobe::log_public(&format!("getVisibility -> {vis}"));
+        // 注意：不在每次轮询时打日志刷屏
 
         let holder = env
             .call_method(
@@ -295,11 +291,7 @@ let _ = env.call_method(&sv, "setVisibility", "(I)V", &[JValue::Int(0)]);
 
         let raw_env = env.get_raw();
         let win = unsafe { ANativeWindow_fromSurface(raw_env, surface.into_raw()) };
-        if win.is_null() {
-            None
-        } else {
-            Some(win)
-        }
+        unsafe { crate::video_decoder::NativeWindowRef::from_acquired(win) }
     }
 
     /// 强制 SurfaceView 重新走一遍 attach 流程，让 Surface 重新创建。
@@ -312,7 +304,7 @@ let _ = env.call_method(&sv, "setVisibility", "(I)V", &[JValue::Int(0)]);
     ///
     /// 做法：从父容器移除再重新加回去。这是唯一能可靠触发 attach 的手段，
     /// 效果等价于"把这块 View 重新装进窗口"。
-    pub fn force_reattach() {
+    pub fn force_reattach_on_main() {
         let Some(vm) = android_window::java_vm() else {
             return;
         };
@@ -379,6 +371,12 @@ let _ = env.call_method(&sv, "setVisibility", "(I)V", &[JValue::Int(0)]);
 
     /// 显示 / 隐藏视频层
     pub fn set_visible(visible: bool) {
+        crate::video_surface::run_on_ui_thread(move || {
+            set_visible_on_main(visible);
+        });
+    }
+
+    pub(super) fn set_visible_on_main(visible: bool) {
         let Some(vm) = android_window::java_vm() else {
             return;
         };
@@ -388,29 +386,12 @@ let _ = env.call_method(&sv, "setVisibility", "(I)V", &[JValue::Int(0)]);
         let Some(sv) = SURFACE_VIEW.get() else {
             return;
         };
-        // 隐藏策略：绝不落到 INVISIBLE/GONE —— 两者都会让系统
-        // SurfaceHolder 收到 surfaceDestroyed 并销毁 Surface。
-        // 实测：从详情页返回后再进第二个视频，Surface 再也 attach 不回来，
-        // 日志刷满「Surface 已拿到但 isValid=false」直到
-        // 「[播放失败] 等待渲染表面超时」，用户看到的就是黑屏。
-        //
-        // 改为 VISIBLE 但 alpha=0：Surface 保持存活，图层只是全透明。
-        // 代价可以忽略（GPU 合成一个空 buffer），换来的是秒进秒出不再黑。
         let alpha = if visible { 1.0f32 } else { 0.0f32 };
-        let _ = env.call_method(
-            sv.as_obj(),
-            "setAlpha",
-            "(F)V",
-            &[JValue::Float(alpha)],
-        );
-        // 同时确保 VISIBLE：alpha=0 只在 VISIBLE 时才有意义，
-        // 若之前处于 INVISIBLE 则 alpha 不生效，Surface 依旧是死的。
-        let _ = env.call_method(
-            sv.as_obj(),
-            "setVisibility",
-            "(I)V",
-            &[JValue::Int(0)],
-        );
+        let _ = env.call_method(sv.as_obj(), "setAlpha", "(F)V", &[JValue::Float(alpha)]);
+        let _ = env.call_method(sv.as_obj(), "setVisibility", "(I)V", &[JValue::Int(0)]);
+        if env.exception_check().unwrap_or(false) {
+            let _ = env.exception_clear();
+        }
     }
 
     static LAST_LAYOUT: std::sync::Mutex<Option<(i32, i32)>> = std::sync::Mutex::new(None);
@@ -1079,7 +1060,7 @@ pub fn setup_on_main_thread() -> bool {
         // 若已存在，恢复可见性并设置默认 16:9 尺寸，确保 Surface 能被窗口系统及时创建
         if imp::surface_view_exists() {
             crate::mxprobe::log_public("SurfaceView 已存在，重置可见与布局");
-            imp::set_visible(true);
+            imp::set_visible_on_main(true);
             imp::update_adaptive_layout(false);
             return true;
         }
@@ -1093,7 +1074,7 @@ pub fn setup_on_main_thread() -> bool {
         let ok = create(raw.cast(), std::ptr::null_mut());
         crate::mxprobe::log_public(&format!("create -> {ok}"));
         if ok {
-            imp::set_visible(true);
+            imp::set_visible_on_main(true);
         }
         ok
     }
@@ -1176,7 +1157,7 @@ pub fn set_adaptive_layout(is_vertical: bool) {
 pub fn force_reattach_surface() {
     run_on_ui_thread(|| {
         #[cfg(target_os = "android")]
-        imp::force_reattach();
+        imp::force_reattach_on_main();
     });
 }
 

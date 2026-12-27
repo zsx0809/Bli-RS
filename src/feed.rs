@@ -96,6 +96,15 @@ fn format_duration(secs: i64) -> String {
 /// 只在写首页缓存时用。数值字段（aid/cid/duration 秒）在 UI 侧已经被
 /// 格式化成字符串了，这里无处可还原，所以留默认值 —— 缓存只用于
 /// **渲染卡片**，打开视频时一律重新请求详情，不依赖这些数字。
+fn parse_duration_secs(text: &str) -> i64 {
+    let parts: Vec<i64> = text.split(':').filter_map(|p| p.trim().parse::<i64>().ok()).collect();
+    match parts.as_slice() {
+        [m, s] => m * 60 + s,
+        [h, m, s] => h * 3600 + m * 60 + s,
+        _ => 0,
+    }
+}
+
 fn row_to_item(v: &VideoItemData) -> bli_protocol::recommend::VideoItem {
     bli_protocol::recommend::VideoItem {
         aid: 0,
@@ -104,7 +113,7 @@ fn row_to_item(v: &VideoItemData) -> bli_protocol::recommend::VideoItem {
         title: v.title.to_string(),
         author: v.author.to_string(),
         cover_url: v.cover_url.to_string(),
-        duration: 0,
+        duration: parse_duration_secs(v.duration.as_str()),
         view_text: v.views.to_string(),
         danmaku_text: v.danmaku.to_string(),
     }
@@ -158,6 +167,14 @@ static FRESH_IDX: std::sync::Mutex<u32> = std::sync::Mutex::new(0);
 static IN_FLIGHT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// 已出现过的 bvid，用于跨页去重
 static SEEN_BVIDS: std::sync::Mutex<Option<HashSet<String>>> = std::sync::Mutex::new(None);
+/// 列表代数：下拉刷新/冷启动替换时递增，旧在飞请求回来后若代数不匹配直接丢弃不写游标不改列表
+static FEED_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+/// 有在飞请求时下拉刷新置 true，当前请求结束后自动补发一次刷新
+static PENDING_REFRESH: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// 当前屏幕是否还是「未经用户滚动交互的初始缓存」，用于决定静默刷新能否替换它
+thread_local! {
+    static CACHE_PRISTINE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
 
 use std::sync::atomic::Ordering;
 
@@ -239,7 +256,15 @@ pub fn load_feed(window: slint::Weak<AppWindow>, _fresh_idx: u32) {
         let raws: Vec<RawItem> = items.iter().map(to_raw).collect();
         let n = items.len();
 
+        if let Ok(mut g) = SEEN_BVIDS.lock() {
+            let seen = g.get_or_insert_with(HashSet::new);
+            seen.clear();
+            for it in &items {
+                seen.insert(it.bvid.clone());
+            }
+        }
         let _ = window.upgrade_in_event_loop(move |w| {
+            CACHE_PRISTINE.with(|c| c.set(true));
             let ui_items: Vec<VideoItemData> =
                 raws.into_iter().map(RawItem::into_slint).collect();
             let model = Rc::new(VecModel::from(pair_rows(ui_items)));
@@ -265,6 +290,8 @@ pub fn load_feed(window: slint::Weak<AppWindow>, _fresh_idx: u32) {
     }
 
     // ---- 2. 无缓存：骨架屏 + 网络 ----
+    FEED_GEN.fetch_add(1, Ordering::SeqCst);
+    PENDING_REFRESH.store(false, Ordering::SeqCst);
     idx_store(0);
     if let Ok(mut g) = SEEN_BVIDS.lock() {
         g.get_or_insert_with(HashSet::new).clear();
@@ -291,16 +318,31 @@ pub fn load_feed(window: slint::Weak<AppWindow>, _fresh_idx: u32) {
 pub fn refresh_feed(window: slint::Weak<AppWindow>) {
     crate::mxprobe::log_public("[Feed] refresh_feed() 被调用（下拉刷新）");
 
-    // 刷新时把游标归零，同时**清空去重表**。
-    //
-    // 不清会怎样：去重表里攒着前几十个 bvid，刷新拉回来的新一批里
-    // 只要有过见过的就全被丢掉 —— 用户看到的就是"下拉刷新只多一个视频"。
-    // 去重只在**同一次连续翻页**内有意义，刷新是新会话，必须重新计数。
+    // 若已有请求在飞：登记待刷新标志并立即显示刷新动画，等当前请求结束后自动补发，
+    // **绝不**在请求发不出去的情况下提前清空 SEEN_BVIDS / FRESH_IDX（旧版会污染去重表）。
+    if IN_FLIGHT.load(Ordering::SeqCst) {
+        PENDING_REFRESH.store(true, Ordering::SeqCst);
+        let _ = window.upgrade_in_event_loop(|w| {
+            w.set_feed_error(Default::default());
+            w.set_more_error(Default::default());
+            w.set_g_refreshing(true);
+        });
+        crate::mxprobe::log_public("[Feed] 已有请求在飞，登记 PENDING_REFRESH 待其结束后补发");
+        return;
+    }
+
+    do_refresh_now(window);
+}
+
+fn do_refresh_now(window: slint::Weak<AppWindow>) {
+    PENDING_REFRESH.store(false, Ordering::SeqCst);
+    FEED_GEN.fetch_add(1, Ordering::SeqCst);
+    CACHE_PRISTINE.with(|c| c.set(false));
+
+    // 刷新是新会话，游标从 0 开始，去重表清空（合并 Prepend 时还会再与屏幕上已有 bvid 去重）
     if let Ok(mut g) = SEEN_BVIDS.lock() {
         g.get_or_insert_with(HashSet::new).clear();
     }
-
-    // 刷新从 fresh_idx = 0 重新开始，对应服务端的一批新推荐
     idx_store(0);
 
     let weak = window.clone();
@@ -310,7 +352,7 @@ pub fn refresh_feed(window: slint::Weak<AppWindow>) {
         w.set_g_refreshing(true);
     });
 
-    spawn_page_request(weak, Mode::Prepend, /* quiet = */ true);
+    spawn_page_request(weak, Mode::Prepend, true);
 }
 
 /// 加载下一页（滚动到底部触发）。
@@ -356,6 +398,7 @@ fn spawn_page_request(weak: slint::Weak<AppWindow>, mode: Mode, quiet: bool) {
     }
 
     let fresh_idx = idx_load();
+    let req_gen = FEED_GEN.load(Ordering::SeqCst);
 
     std::thread::spawn(move || {
         let rt = match tokio::runtime::Builder::new_current_thread()
@@ -413,6 +456,16 @@ fn spawn_page_request(weak: slint::Weak<AppWindow>, mode: Mode, quiet: bool) {
                     ));
                 }
 
+                // 若代数已过期（期间用户执行了新一轮刷新）：直接丢弃，不改去重表/游标/列表
+                if FEED_GEN.load(Ordering::SeqCst) != req_gen {
+                    crate::mxprobe::log_public(&format!(
+                        "[Feed] 丢弃过期响应（gen {req_gen} != {}）",
+                        FEED_GEN.load(Ordering::SeqCst)
+                    ));
+                    finish_in_flight_and_flush_pending(&weak);
+                    return;
+                }
+
                 // 跨页去重：推荐流偶尔会把同一个视频重复推回来
                 let mut fresh: Vec<bli_protocol::recommend::VideoItem> = Vec::new();
                 {
@@ -429,14 +482,8 @@ fn spawn_page_request(weak: slint::Weak<AppWindow>, mode: Mode, quiet: bool) {
                     }
                 }
 
-                // 游标递增（0,1,2,3…，与 PiliPlus RcmdController 一致）
+                // 游标递增（0,1,2,3…）
                 idx_store(fresh_idx + 1);
-
-                let covers: Vec<(String, String)> = fresh
-                    .iter()
-                    .filter(|v| !v.cover_url.is_empty())
-                    .map(|v| (v.bvid.clone(), v.cover_url.clone()))
-                    .collect();
 
                 let raws: Vec<RawItem> = fresh.iter().map(to_raw).collect();
 
@@ -455,26 +502,61 @@ fn spawn_page_request(weak: slint::Weak<AppWindow>, mode: Mode, quiet: bool) {
                         }
                     }
 
+                    let had_rows = !all.is_empty();
                     match mode {
                         Mode::Replace => {
+                            CACHE_PRISTINE.with(|c| c.set(false));
                             all = pair_rows(new_items);
                         }
                         Mode::Prepend => {
-                            // 新内容插到顶部：先排新的一批，再接旧列表。
-                            // 旧列表最后一行若是单卡（奇数），要重新整理 ——
-                            // 直接拼接会留下一个"只有左卡"的空洞。
-                            let mut merged = new_items;
+                            // 与屏幕已有卡片按 bvid 去重，避免新旧批次重合插进重复卡片
+                            let mut existing_ids: HashSet<String> = HashSet::new();
+                            for row in &all {
+                                existing_ids.insert(row.left.id.to_string());
+                                if row.has_right {
+                                    existing_ids.insert(row.right.id.to_string());
+                                }
+                            }
+                            let mut merged: Vec<VideoItemData> = new_items
+                                .into_iter()
+                                .filter(|it| !existing_ids.contains(it.id.as_str()))
+                                .collect();
                             for row in all.drain(..) {
                                 merged.push(row.left);
                                 if row.has_right {
                                     merged.push(row.right);
                                 }
                             }
+                            // 防止反复下拉无限堆积旧数据：最多保留最新 120 条卡片
+                            merged.truncate(120);
                             all = pair_rows(merged);
+                            // 把最终屏幕上的 bvid 同步回 SEEN_BVIDS，保持去重表与屏幕一致
+                            if let Ok(mut g) = SEEN_BVIDS.lock() {
+                                let seen = g.get_or_insert_with(HashSet::new);
+                                for row in &all {
+                                    seen.insert(row.left.id.to_string());
+                                    if row.has_right {
+                                        seen.insert(row.right.id.to_string());
+                                    }
+                                }
+                            }
                         }
                         Mode::Append => {
-                            let mut incoming = new_items.into_iter();
-                            // 上一页最后一行可能只有左卡，新数据补到右侧
+                            let existing_ids: HashSet<String> = all
+                                .iter()
+                                .flat_map(|r| {
+                                    let mut v = vec![r.left.id.to_string()];
+                                    if r.has_right {
+                                        v.push(r.right.id.to_string());
+                                    }
+                                    v
+                                })
+                                .collect();
+                            let filtered: Vec<VideoItemData> = new_items
+                                .into_iter()
+                                .filter(|it| !existing_ids.contains(it.id.as_str()))
+                                .collect();
+                            let mut incoming = filtered.into_iter();
                             if all.last().is_some_and(|r| !r.has_right) {
                                 if let Some(first) = incoming.next() {
                                     if let Some(last) = all.last_mut() {
@@ -487,13 +569,31 @@ fn spawn_page_request(weak: slint::Weak<AppWindow>, mode: Mode, quiet: bool) {
                             all.extend(pair_rows(rest));
                         }
                         Mode::Refresh => {
-                            // 静默刷新：列表已有内容就完全不动，
-                            // 免得用户正在看的时候列表突然整体换掉
-                            if all.is_empty() {
+                            // 静默刷新：如果当前屏幕还是未交互过的初始缓存，直接用最新数据替换（顺便修掉旧时长等）；
+                            // 若用户已经在看/滚动当前列表，则保留列表不动。
+                            if all.is_empty() || CACHE_PRISTINE.with(|c| c.replace(false)) {
                                 all = pair_rows(new_items);
                             }
                         }
                     }
+                    let _ = had_rows;
+
+                    // 只为**最终实际写入列表**里的卡片收集封面（不再给被丢弃的 fresh 白下封面）
+                    let mut seen_cover_ids: HashSet<String> = HashSet::new();
+                    let covers: Vec<(String, String)> = all
+                        .iter()
+                        .flat_map(|r| {
+                            let mut v = Vec::new();
+                            if r.left.cover.width() == 0 {
+                                v.push((r.left.id.to_string(), r.left.cover_url.to_string()));
+                            }
+                            if r.has_right && (r.right.cover.width() == 0) {
+                                v.push((r.right.id.to_string(), r.right.cover_url.to_string()));
+                            }
+                            v
+                        })
+                        .filter(|(id, url)| !id.is_empty() && !url.is_empty() && seen_cover_ids.insert(id.clone()))
+                        .collect();
 
                     // 写盘要用，先拷一份扁平列表再 move
                     let cache_snapshot: Vec<bli_protocol::recommend::VideoItem> = all
@@ -507,37 +607,40 @@ fn spawn_page_request(weak: slint::Weak<AppWindow>, mode: Mode, quiet: bool) {
                         })
                         .collect();
 
+                    // 把旧模型里已加载好的封面按 bvid 带回来，防止刷新/翻页时屏幕上已有图片闪灰
+                    if let Some(ref old_m) = MODEL.with(|m| m.borrow().clone()) {
+                        for row in all.iter_mut() {
+                            for i in 0..old_m.row_count() {
+                                if let Some(orow) = old_m.row_data(i) {
+                                    if row.left.id == orow.left.id && row.left.cover.width() == 0 {
+                                        row.left.cover = orow.left.cover.clone();
+                                    }
+                                    if row.has_right && orow.has_right && row.right.id == orow.right.id && row.right.cover.width() == 0 {
+                                        row.right.cover = orow.right.cover.clone();
+                                    }
+                                }
+                            }
+                        }
+                    }
+
                     let model = Rc::new(VecModel::from(all));
                     w.set_rows(ModelRc::from(model.clone()));
                     MODEL.with(|m| *m.borrow_mut() = Some(model));
                     ensure_cover_pump();
 
-                    // 到底判断。
-                    //
-                    // App 端接口每页固定 10~12 条（不是 Web 端的 20），
-                    // 所以阈值不能用 20，否则第一页就判"到底了"。
-                    //
-                    // 而且 App 推荐流理论上**无限**（PiliPlus 里 isEnd 恒为
-                    // false，翻到底自动续），只要服务端还在给内容就不该停。
-                    // 这里只拦住"服务端返回空页"这一种真到底的情况。
+                    finish_in_flight_and_flush_pending(&w.as_weak());
+
                     w.set_has_more(count > 0);
                     w.set_loading_more(false);
                     w.set_g_refreshing(false);
                     w.set_g_pull(Default::default());
                     w.set_feed_state(2);
                     w.set_feed_error(Default::default());
+                    w.set_more_error(Default::default());
 
                     spawn_batched_loader(covers);
-
-                    // 整份列表写盘（不是只写本页）。
-                    //
-                    // 为什么要按合并后的完整列表写：缓存的作用是让下次
-                    // 冷启动直接看到"上次关掉时的那屏内容"。只写本页的话，
-                    // 翻到第 5 页关掉，下次打开只剩第 5 页那 20 条，比原来还少。
                     cache_write(&cache_snapshot);
                 });
-
-
             }
             Err(e) => {
                 log::warn!("推荐流加载失败: {e}");
@@ -676,6 +779,15 @@ fn fill_cover(model: &Rc<VecModel<VideoRowPair>>, bvid: &str, img: Image) {
     }
 }
 
+/// 在一次请求处理完（成功或失败或过期）后清理刷新态；若期间有用户触发的 PENDING_REFRESH 则补发。
+fn finish_in_flight_and_flush_pending(window: &slint::Weak<AppWindow>) {
+    if PENDING_REFRESH.swap(false, Ordering::SeqCst) {
+        crate::mxprobe::log_public("[Feed] 补发之前被在飞请求挡住的 PENDING_REFRESH");
+        let w2 = window.clone();
+        do_refresh_now(w2);
+    }
+}
+
 fn report_error(window: &slint::Weak<AppWindow>, msg: String, mode: Mode, quiet: bool) {
     let _ = window.upgrade_in_event_loop(move |w| {
         w.set_loading_more(false);
@@ -683,20 +795,20 @@ fn report_error(window: &slint::Weak<AppWindow>, msg: String, mode: Mode, quiet:
         w.set_g_pull(Default::default());
 
         match mode {
-            // 加载更多失败：列表保留，底部显示「上滑重试」
+            // 只有加载更多失败才写 more_error（UI 底部显示「点击重试」）
             Mode::Append => {
                 w.set_more_error(msg.as_str().into());
             }
-            // 刷新失败：列表里已经有东西的话不要整屏报错，
-            // 只在底部留一句提示（用户还在看原来的内容）
+            // 下拉刷新 / 静默刷新失败：绝不写 more_error（否则会把触底加载更多永久锁死）
             Mode::Prepend | Mode::Refresh if quiet => {
-                w.set_more_error(msg.as_str().into());
+                log::warn!("推荐刷新失败: {}", msg);
             }
             _ => {
                 w.set_feed_error(msg.as_str().into());
                 w.set_feed_state(3);
             }
         }
+        finish_in_flight_and_flush_pending(&w.as_weak());
     });
 }
 

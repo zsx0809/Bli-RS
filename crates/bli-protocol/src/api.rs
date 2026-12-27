@@ -93,8 +93,16 @@ pub const APP_SEARCH_RECOMMEND: &str = "/x/v2/search/recommend";
 // 是必需的（防盗链），UA 则影响返回的数据形态。
 // ------------------------------------------------------------------------------
 
-pub const BROWSER_UA_PC: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) \
-AppleWebKit/605.1.15 (KHTML, like Gecko) Version/15.2 Safari/605.1.15";
+pub const BROWSER_UA_PC: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) \
+AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+
+/// 音视频流下载专用 UA。
+///
+/// 实测 B 站视频 CDN 新版防盗链（响应头 `x-upsig-version: 20261118`）对
+/// 旧 Safari UA 在缓存 MISS 回源时直接返回 403（热缓存 HIT 才偶尔放行），
+/// 换成现代 Chrome UA 后所有主/备节点均稳定返回 206。
+pub const STREAM_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) \
+AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 
 pub const REFERER: &str = "https://www.bilibili.com";
 

@@ -26,6 +26,13 @@ static AUDIO_CLOCK: Mutex<Option<std::sync::Arc<crate::audio_out::PlayClock>>> =
 /// 这样后台期间下载的进度不会丢。
 static CURRENT_BUFFER: Mutex<Option<std::sync::Arc<crate::stream_source::SharedBuffer>>> =
     Mutex::new(None);
+/// 当前会话所有下载任务的取消标志：切视频/返回首页时立即置位，旧下载线程立刻停止抢带宽和写盘
+static DOWNLOAD_CANCELS: Mutex<Vec<std::sync::Arc<AtomicBool>>> = Mutex::new(Vec::new());
+/// 后台重建视频解码器的代数（防多次 Resume/Start 叠加起多个解码器）
+static BG_RESUME_GEN: AtomicU64 = AtomicU64::new(0);
+static LAST_KNOWN_VIDEO_PTS_US: AtomicI64 = AtomicI64::new(0);
+/// 用户在待播流 URL 尚未拉取完成前就点了播放键
+static USER_WANTS_PLAY: AtomicBool = AtomicBool::new(false);
 /// 当前视频分辨率（宽, 高）。全屏 letterbox 计算要用。
 static VIDEO_SIZE: Mutex<Option<(i32, i32)>> = Mutex::new(None);
 /// 全局播放会话序列号，杜绝多任务并发争抢 Surface 与 Codec 冲突
@@ -51,8 +58,8 @@ static DURATION_US: AtomicI64 = AtomicI64::new(0);
 struct PendingStream {
     session: u64,
     bvid: String,
-    url: String,
-    audio_url: Option<String>,
+    urls: Vec<String>,
+    audio_urls: Vec<String>,
     duration_us: i64,
 }
 
@@ -145,17 +152,28 @@ struct RawComment {
 /// 界面上永远停在"视频加载中…"。用户看到的是一个不动也不报错的播放器，
 /// 唯一出路是手动返回，体感就是"点了一下没反应，然后自己跳了下一个视频"。
 fn report_fail(window: &slint::Weak<AppWindow>, msg: String) {
-    crate::mxprobe::log_public(&format!("[播放失败] {msg}"));
-    // 视频层是窗口表面之上的独立图层，盖着的时候播放区里什么都看不见。
-    // 失败时把它调全透明，否则用户只会看到一块黑，读不到下面这段错误文案。
-    // （set_visible(false) 走的是 alpha=0，不是 INVISIBLE —— Surface 不会被销毁。）
-    crate::video_surface::set_visible(false);
+    // 只报告当前活跃会话的错误，旧会话的迟到错误直接忽略
+    report_fail_for(window, PLAY_SESSION.load(Ordering::SeqCst), msg);
+}
+
+fn report_fail_for(window: &slint::Weak<AppWindow>, session: u64, msg: String) {
+    crate::mxprobe::log_public(&format!("[播放失败 session={session}] {msg}"));
+    let w = window.clone();
+    let msg2 = msg.clone();
     let _ = window.upgrade_in_event_loop(move |w| {
+        if PLAY_SESSION.load(Ordering::SeqCst) != session {
+            return;
+        }
+        crate::video_surface::set_visible(false);
         let mut d = w.get_current_detail();
         d.is_ready = false;
-        d.load_error = msg.as_str().into();
+        d.load_error = msg2.as_str().into();
         w.set_current_detail(d);
+        w.set_play_paused(true);
+        w.set_awaiting_play(false);
+        w.set_playback_started(false);
     });
+    let _ = w;
 }
 
 // ==============================================================================
@@ -179,47 +197,61 @@ fn report_fail(window: &slint::Weak<AppWindow>, msg: String) {
 
 /// 当前是否处于后台（后台时视频解码器应为 None）
 static IN_BACKGROUND: AtomicBool = AtomicBool::new(false);
+/// 进后台时是否主动停掉了视频解码器（回前台只在这种情况下才重建，避免重复叠解码器）
+static VIDEO_STOPPED_BY_BG: AtomicBool = AtomicBool::new(false);
 
-/// 由 lib.rs 的生命周期监听调用。`kind` 是事件名，只做关键字匹配。
 pub fn on_lifecycle(kind: &str) {
-    let to_background = kind.contains("Pause") || kind.contains("Stop");
-    let to_foreground = kind.contains("Resume") || kind.contains("Start");
+    let to_background = kind == "Pause" || kind == "Stop";
+    let to_foreground = kind == "Start" || kind == "Resume";
 
-    if to_background && !IN_BACKGROUND.swap(true, Ordering::SeqCst) {
-        crate::mxprobe::log_public("[Lifecycle] 进入后台：停视频解码，保留音频");
-
-        // 停视频解码器 + 把视频层调透明。
-        // 注意**不清** PENDING_STREAM、不动 PLAY_SESSION ——
-        // 会话仍然是同一个，回前台要接着播。
-        if let Ok(mut cur) = CURRENT.lock() {
-            if let Some(mut d) = cur.take() {
-                d.stop();
+    if to_background {
+        if !IN_BACKGROUND.swap(true, Ordering::SeqCst) {
+            crate::mxprobe::log_public("[Lifecycle] 进入后台：停视频解码，保留音频");
+            let mut stopped_any = false;
+            if let Ok(mut cur) = CURRENT.lock() {
+                if let Some(mut d) = cur.take() {
+                    d.stop();
+                    stopped_any = true;
+                }
             }
+            VIDEO_STOPPED_BY_BG.store(stopped_any, Ordering::SeqCst);
+            crate::video_surface::set_visible(false);
         }
-        crate::video_surface::set_visible(false);
+    } else if to_foreground {
+        let was_bg = IN_BACKGROUND.swap(false, Ordering::SeqCst);
+        crate::mxprobe::log_public(&format!("[Lifecycle] {kind} 回到前台 (was_bg={was_bg})"));
 
-        // 音频继续：确保它不是暂停状态（用户可能是在播放中切的后台）
-        // 只有用户显式暂停过才该保持暂停，这里不强行 resume。
-    } else if to_foreground && IN_BACKGROUND.swap(false, Ordering::SeqCst) {
-        crate::mxprobe::log_public("[Lifecycle] 回到前台：重建视频");
-
-        // 没有音频时钟 = 当前根本没在播放（已停止/已退出详情页），
-        // 此时不该凭空恢复视频。
-        let has_clock = AUDIO_CLOCK.lock().ok().and_then(|g| g.clone()).is_some();
+        let has_clock = AUDIO_CLOCK
+            .lock()
+            .ok()
+            .and_then(|g| g.clone())
+            .map(|c| !c.is_dead())
+            .unwrap_or(false);
         if !has_clock {
-            crate::mxprobe::log_public("[Lifecycle] 无活动播放会话，不恢复视频");
             return;
         }
 
-        resume_video_after_background();
+        // 若当前已有视频解码器在跑（例如只是弹出系统权限框触发了 Pause/Resume 对），
+        // 只恢复画面可见即可，绝不能重复创建第二个解码器。
+        let already_running = CURRENT.lock().map(|c| c.is_some()).unwrap_or(false);
+        if already_running {
+            if !crate::settings::get_bool("audio_only", false) {
+                crate::video_surface::set_visible(true);
+            }
+            VIDEO_STOPPED_BY_BG.store(false, Ordering::SeqCst);
+            return;
+        }
+
+        // 只有在后台确实停掉了解码器、或当前没有解码器但处于播放会话中时才重建
+        if was_bg || VIDEO_STOPPED_BY_BG.load(Ordering::SeqCst) {
+            VIDEO_STOPPED_BY_BG.store(false, Ordering::SeqCst);
+            resume_video_after_background();
+        }
     }
 }
 
 /// 回前台后重建视频链路（Surface → 解码器），音频不受影响。
 fn resume_video_after_background() {
-    // 取保存的视频缓冲（起播时存进去的）。
-    // 用同一份 SharedBuffer 意味着：如果后台期间下载还在继续，
-    // 恢复后解码器能直接读到新增的数据，不需要重新下载。
     let buffer = CURRENT_BUFFER.lock().ok().and_then(|g| g.clone());
     let Some(buffer) = buffer else {
         crate::mxprobe::log_public("[Lifecycle] 没有视频缓冲，无法恢复");
@@ -227,46 +259,82 @@ fn resume_video_after_background() {
     };
 
     let session = PLAY_SESSION.load(Ordering::SeqCst);
+    let gen = BG_RESUME_GEN.fetch_add(1, Ordering::SeqCst) + 1;
+    // 优先从当前音频时钟位置（或上次视频 PTS）附近直接 seek 起播，
+    // 避免从 0 秒开始逐帧丢帧追到 20 分钟后才出画面（卡在封面/上一帧的根因）。
+    let clock = AUDIO_CLOCK.lock().ok().and_then(|g| g.clone());
+    let clock_pos = clock.as_ref().map(|c| c.position_us()).unwrap_or(-1);
+    let dur = DURATION_US.load(Ordering::SeqCst);
+    let mut resume_pos_us = if clock_pos > 0 { clock_pos } else { LAST_KNOWN_VIDEO_PTS_US.load(Ordering::SeqCst).max(0) };
+    if dur > 0 {
+        if resume_pos_us >= dur - 500_000 {
+            resume_pos_us = (dur - 2_000_000).max(0);
+        }
+        resume_pos_us = resume_pos_us.min(dur);
+    }
+    let audio_only = crate::settings::get_bool("audio_only", false);
 
     std::thread::spawn(move || {
-        // 给系统一点时间重建 Surface
-        std::thread::sleep(std::time::Duration::from_millis(300));
-
-        if PLAY_SESSION.load(Ordering::SeqCst) != session {
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        if PLAY_SESSION.load(Ordering::SeqCst) != session
+            || BG_RESUME_GEN.load(Ordering::SeqCst) != gen
+            || IN_BACKGROUND.load(Ordering::SeqCst)
+        {
             return;
         }
 
-        let Some(surface) = wait_surface() else {
+        let Some(win_ref) = crate::video_surface::acquire_native_window() else {
             crate::mxprobe::log_public("[Lifecycle] 恢复失败：Surface 未就绪");
             return;
         };
 
-        let clock = AUDIO_CLOCK.lock().ok().and_then(|g| g.clone());
-
-        crate::video_surface::set_visible(true);
-        crate::mxprobe::log_public("[Lifecycle] 重建视频解码器，跟随音频时钟");
+        if !audio_only {
+            crate::video_surface::set_visible(true);
+        }
+        crate::mxprobe::log_public(&format!(
+            "[Lifecycle] 重建视频解码器并从 {}ms 续播",
+            resume_pos_us / 1000
+        ));
 
         let dec = crate::video_decoder::VideoDecoder::start(
             buffer,
             clock,
-            surface,
-            || {
+            win_ref,
+            move || {
                 crate::mxprobe::log_public("[Lifecycle] 视频已恢复送显");
             },
             |e| {
                 crate::mxprobe::log_public(&format!("[Lifecycle] 恢复后解码失败: {e}"));
             },
         );
-
-        if let Ok(mut cur) = CURRENT.lock() {
-            *cur = Some(dec);
+        if resume_pos_us > 0 {
+            dec.controls.request_seek(resume_pos_us);
         }
+
+        if PLAY_SESSION.load(Ordering::SeqCst) != session
+            || BG_RESUME_GEN.load(Ordering::SeqCst) != gen
+        {
+            let mut d = dec;
+            d.stop();
+            return;
+        }
+        if let Ok(mut cur) = CURRENT.lock() {
+            if cur.is_some() {
+                // 期间已有新解码器起来（例如用户手动切换了），直接丢弃旧的
+                let mut d = dec;
+                d.stop();
+            } else {
+                *cur = Some(dec);
+            }
+        }
+        let _ = w_clone;
     });
 }
 
 /// 停止当前播放并隐藏视频层
 pub fn stop_play() {
     PLAY_SESSION.fetch_add(1, Ordering::SeqCst);
+    BG_RESUME_GEN.fetch_add(1, Ordering::SeqCst);
     stop_current();
     // 用 alpha=0 隐藏，不销毁 Surface。
     // 曾经这里走 INVISIBLE，结果返回后再进下一个视频 Surface 再也 attach
@@ -288,6 +356,8 @@ pub fn play(window: slint::Weak<AppWindow>, bvid: String, auto_play: bool) {
     // 新会话先把时长清零：seek 在时长未知时会安全忽略，
     // 总比拿上一个视频的时长算出一个荒谬的跳转点强。
     DURATION_US.store(0, Ordering::SeqCst);
+    USER_WANTS_PLAY.store(false, Ordering::SeqCst);
+    LAST_KNOWN_VIDEO_PTS_US.store(0, Ordering::SeqCst);
     if let Ok(mut g) = CURRENT_BVID.lock() {
         *g = Some(bvid.clone());
     }
@@ -321,9 +391,17 @@ pub fn play(window: slint::Weak<AppWindow>, bvid: String, auto_play: bool) {
     let bvid_initial = bvid.clone();
     let _ = window.upgrade_in_event_loop(move |w| {
         w.set_app_mode(1);
-        // 根据是否自动播放设置等待起播状态
         w.set_awaiting_play(!auto_play);
         w.set_playback_started(false);
+        w.set_play_paused(false);
+        w.set_play_progress(0.0);
+        w.set_play_time_current("00:00".into());
+        w.set_play_time_total("00:00".into());
+        w.set_comments_loading_more(false);
+        w.set_comments_has_more(true);
+        w.set_comments_total(0);
+        w.set_reply_panel_open(false);
+        w.set_reply_target("".into());
         let mut detail = w.get_current_detail();
         detail.bvid = bvid_initial.into();
         detail.title = "正在获取视频数据…".into();
@@ -331,9 +409,18 @@ pub fn play(window: slint::Weak<AppWindow>, bvid: String, auto_play: bool) {
         detail.is_ready = false;
         detail.is_vertical = false;
         detail.load_error = "".into();
+        detail.cover = Image::default();
+        detail.author_face = Image::default();
+        detail.author = "".into();
+        detail.up_fans = "".into();
+        detail.up_videos = "".into();
         w.set_current_detail(detail);
-        // 清空前次评论
+        w.set_related_videos(ModelRc::new(Rc::new(VecModel::default())));
         w.set_video_comments(ModelRc::new(Rc::new(VecModel::default())));
+        COMMENT_GEN.fetch_add(1, Ordering::SeqCst);
+        if let Ok(mut cs) = CURRENT_RELATED.lock() {
+            cs.clear();
+        }
     });
 
     // 2. 准备 SurfaceView 并立即确保其可见且具备有效尺寸（杜绝 Surface 未分配与 isValid=false）
@@ -353,7 +440,7 @@ pub fn play(window: slint::Weak<AppWindow>, bvid: String, auto_play: bool) {
         {
             Ok(rt) => rt,
             Err(e) => {
-                report_fail(&w_clone, format!("初始化运行时失败: {e}"));
+                report_fail_for(&w_clone, my_session, format!("初始化运行时失败: {e}"));
                 return;
             }
         };
@@ -363,13 +450,16 @@ pub fn play(window: slint::Weak<AppWindow>, bvid: String, auto_play: bool) {
         let client = match crate::client() {
             Some(c) => c,
             None => {
-                report_fail(&w_clone, "初始化网络失败".into());
+                report_fail_for(&w_clone, my_session, "初始化网络失败".into());
                 return;
             }
         };
 
         // 3.1 拉取视频详情
         let detail_res = rt.block_on(client.video_detail(&bvid));
+        if PLAY_SESSION.load(Ordering::SeqCst) != my_session {
+            return;
+        }
         let (aid, cid, _is_vertical, face_url, pic_url, owner_mid) = match detail_res {
             Ok(d) => {
                 let aid = d.aid;
@@ -405,6 +495,9 @@ pub fn play(window: slint::Weak<AppWindow>, bvid: String, auto_play: bool) {
 
                 let w_detail = w_clone.clone();
                 let _ = w_detail.upgrade_in_event_loop(move |w| {
+                    if PLAY_SESSION.load(Ordering::SeqCst) != my_session {
+                        return;
+                    }
                     let mut cur = w.get_current_detail();
                     cur.bvid = raw.bvid.into();
                     cur.title = raw.title.into();
@@ -432,7 +525,7 @@ pub fn play(window: slint::Weak<AppWindow>, bvid: String, auto_play: bool) {
                 (aid, cid, is_vert, face, pic, owner_mid)
             }
             Err(e) => {
-                report_fail(&w_clone, format!("获取视频信息失败: {e}"));
+                report_fail_for(&w_clone, my_session, format!("获取视频信息失败: {e}"));
                 return;
             }
         };
@@ -440,17 +533,22 @@ pub fn play(window: slint::Weak<AppWindow>, bvid: String, auto_play: bool) {
         // 异步下载封面图并垫底 (彻底杜绝黑屏)
         if !pic_url.is_empty() {
             let w_pic = w_clone.clone();
+            let bv_for_cover = bvid.clone();
             std::thread::spawn(move || {
-                let rt_pic = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
-                    Ok(r) => r,
-                    Err(_) => return,
-                };
-                if let Some((w, h, rgba)) = rt_pic.block_on(download_raw_image(&pic_url)) {
+                if let Some((w, h, rgba)) = fetch_rgba_rect(&pic_url) {
+                    if PLAY_SESSION.load(Ordering::SeqCst) != my_session {
+                        return;
+                    }
                     let _ = w_pic.upgrade_in_event_loop(move |w_ui| {
-                        let buf = SharedPixelBuffer::<Rgba8Pixel>::clone_from_slice(&rgba, w, h);
+                        if PLAY_SESSION.load(Ordering::SeqCst) != my_session {
+                            return;
+                        }
                         let mut cur = w_ui.get_current_detail();
-                        cur.cover = Image::from_rgba8(buf);
-                        w_ui.set_current_detail(cur);
+                        if cur.bvid.as_str() == bv_for_cover.as_str() {
+                            let buf = SharedPixelBuffer::<Rgba8Pixel>::clone_from_slice(&rgba, w, h);
+                            cur.cover = Image::from_rgba8(buf);
+                            w_ui.set_current_detail(cur);
+                        }
                     });
                 }
             });
@@ -459,17 +557,19 @@ pub fn play(window: slint::Weak<AppWindow>, bvid: String, auto_play: bool) {
         // 异步下载 UP 头像并回填
         if !face_url.is_empty() {
             let w_face = w_clone.clone();
+            let bv_for_face = bvid.clone();
             std::thread::spawn(move || {
-                let rt_img = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
-                    Ok(r) => r,
-                    Err(_) => return,
-                };
-                if let Some((w, h, rgba)) = rt_img.block_on(download_raw_image(&face_url)) {
+                if let Some((w, h, rgba)) = fetch_rgba_square(&face_url) {
+                    if PLAY_SESSION.load(Ordering::SeqCst) != my_session {
+                        return;
+                    }
                     let _ = w_face.upgrade_in_event_loop(move |w_ui| {
-                        let buf = SharedPixelBuffer::<Rgba8Pixel>::clone_from_slice(&rgba, w, h);
                         let mut cur = w_ui.get_current_detail();
-                        cur.author_face = Image::from_rgba8(buf);
-                        w_ui.set_current_detail(cur);
+                        if cur.bvid.as_str() == bv_for_face.as_str() {
+                            let buf = SharedPixelBuffer::<Rgba8Pixel>::clone_from_slice(&rgba, w, h);
+                            cur.author_face = Image::from_rgba8(buf);
+                            w_ui.set_current_detail(cur);
+                        }
                     });
                 }
             });
@@ -490,6 +590,9 @@ pub fn play(window: slint::Weak<AppWindow>, bvid: String, auto_play: bool) {
 
         // 3.3 拉取相关视频推荐
         let rel_res = rt.block_on(client.related_videos(&bvid));
+        if PLAY_SESSION.load(Ordering::SeqCst) != my_session {
+            return;
+        }
         match rel_res {
             Ok(related_list) => {
                 crate::mxprobe::log_public(&format!(
@@ -533,6 +636,9 @@ pub fn play(window: slint::Weak<AppWindow>, bvid: String, auto_play: bool) {
 
                 let w_rel = w_clone.clone();
                 let _ = w_rel.upgrade_in_event_loop(move |w| {
+                    if PLAY_SESSION.load(Ordering::SeqCst) != my_session {
+                        return;
+                    }
                     let ui_list: Vec<RelatedVideoData> = raw_rel
                         .into_iter()
                         .map(|r| RelatedVideoData {
@@ -600,11 +706,15 @@ pub fn play(window: slint::Weak<AppWindow>, bvid: String, auto_play: bool) {
             return;
         }
 
-        // 3.4 拿播放地址与媒体流
-        let info = match rt.block_on(client.play_url(&bvid, cid)) {
+        // 3.4 拿播放地址与媒体流（按用户选择的清晰度请求 qn）
+        let qn_req = {
+            let d = DESIRED_QN.load(Ordering::SeqCst);
+            if d > 0 { d } else { 80 }
+        };
+        let info = match rt.block_on(client.play_url_with_qn(&bvid, cid, qn_req)) {
             Ok(v) => v,
             Err(e) => {
-                report_fail(&w_clone, format!("获取播放地址失败: {e}"));
+                report_fail_for(&w_clone, my_session, format!("获取播放地址失败: {e}"));
                 return;
             }
         };
@@ -648,12 +758,6 @@ pub fn restore_quality_pref() {
 }
 
 /// 拿到 playurl 结果后：挑轨道 → 更新清晰度菜单 → 起播（或暂存待播）。
-///
-/// 从 `play()` 里抽出来，是因为「切换清晰度」也需要这个流程 ——
-/// 但它**不该**连带重拉详情、评论、相关推荐（那会让用户在切档位时
-/// 看到标题变回"正在获取视频数据…"、评论区清空重来）。
-///
-/// 参数 `cid` 只为日志与 audio 选择的一致性；真正的轨道挑选全在 `info` 里。
 fn start_from_playinfo(
     window: slint::Weak<AppWindow>,
     my_session: u64,
@@ -666,7 +770,6 @@ fn start_from_playinfo(
 
     let desired = DESIRED_QN.load(Ordering::SeqCst);
 
-    // 先把候选档位存起来给 UI（无论最后选了哪个）
     let options = info.quality_options();
     if let Ok(mut g) = QUALITY_LIST.lock() {
         *g = options.clone();
@@ -676,9 +779,12 @@ fn start_from_playinfo(
         let labels: Vec<String> = std::iter::once("自动".to_string())
             .chain(options.iter().map(|(_, l)| l.clone()))
             .collect();
-        // UI 侧的索引是 labels 的下标；用户选了哪一项也按下标回传。
-        // 记住用户选的那一档，重启后要还原。
-        let sel = QUALITY_LIST_INDEX.load(Ordering::SeqCst) as i32;
+        let sel = {
+            // 防御：用户之前选的菜单下标超过本视频可用档位时，回落到 0（自动）
+            let max_idx = options.len() as i32;
+            let i = QUALITY_LIST_INDEX.load(Ordering::SeqCst) as i32;
+            if i > max_idx { 0 } else { i }
+        };
         let _ = w_q.upgrade_in_event_loop(move |w| {
             let model: Vec<slint::SharedString> =
                 labels.iter().map(|s| s.as_str().into()).collect();
@@ -691,11 +797,12 @@ fn start_from_playinfo(
         info.pick_video_by_id(desired)
             .or_else(|| info.pick_video(Some(1080)))
     } else {
+        // 「自动」：优先 1080P（若登录态给了 1080P），否则次高档
         info.pick_video(Some(1080))
     };
 
     let Some(vtrack) = picked else {
-        report_fail(&w_clone, "该视频没有可用的视频流（可能是充电专属或地区限制）".into());
+        report_fail_for(&w_clone, my_session, "该视频没有可用的视频流（可能是充电专属或地区限制）".into());
         return;
     };
 
@@ -705,18 +812,18 @@ fn start_from_playinfo(
         vtrack.height.unwrap_or(0),
         vtrack.id
     ));
-    let Some(url) = vtrack.primary_url().map(|s| s.to_string()) else {
-        report_fail(&w_clone, "视频流地址为空".into());
+    let video_urls = vtrack.candidate_urls();
+    if video_urls.is_empty() {
+        report_fail_for(&w_clone, my_session, "视频流地址为空".into());
         return;
-    };
+    }
 
-    let audio_url = info
-        .audio
-        .iter()
-        .find(|t| t.primary_url().is_some())
-        .and_then(|t| t.primary_url().map(|s| s.to_string()));
+    let picked_audio = info.pick_audio();
+    let audio_urls = picked_audio
+        .map(|t| t.candidate_urls())
+        .unwrap_or_default();
 
-    if let Some(a) = info.pick_audio() {
+    if let Some(a) = picked_audio {
         crate::mxprobe::log_public(&format!(
             "[Player] 选中音轨: {} {} {}bps",
             a.id, a.codecs, a.bandwidth
@@ -743,184 +850,186 @@ fn start_from_playinfo(
     DURATION_US.store(dur_us, Ordering::SeqCst);
     crate::mxprobe::log_public(&format!("[Player] 总时长: {}s", info.duration));
 
-    if !auto_play {
+    let auto_now = auto_play || USER_WANTS_PLAY.load(Ordering::SeqCst);
+    if !auto_now {
         crate::mxprobe::log_public("[Player] 自动播放已关闭，等待用户手动起播");
         if let Ok(mut pending) = PENDING_STREAM.lock() {
             *pending = Some(PendingStream {
                 session: my_session,
                 bvid: bvid.clone(),
-                url: url.clone(),
-                audio_url: audio_url.clone(),
+                urls: video_urls,
+                audio_urls,
                 duration_us: dur_us,
             });
         }
         let w_wait = w_clone.clone();
         let _ = w_wait.upgrade_in_event_loop(move |w| {
             w.set_awaiting_play(true);
+            w.set_play_paused(false);
         });
         return;
     }
 
-    start_playback(window, my_session, bvid, url, audio_url, client, dur_us);
+    start_playback(window, my_session, bvid, video_urls, audio_urls, client, dur_us);
 }
 
-/// 真正启动播放：下载视频流 → 等 Surface → 起解码器 → 回填进度。
-///
-/// 从 `play()` 里抽出来，是因为「自动播放关闭」时需要在**用户点击之后**
-/// 才走这条路。抽出来之前它是内联在 play 的闭包里的，没法二次调用。
-///
-/// 参数 `client` 要传进来而不是内部新建：playurl 已经拿过一次，
-/// 这里直接用同一份 client 下载流，省掉重复的 WBI 签名握手。
+/// 真正启动播放：边下边播（有界分块下载 + 多备用源轮换 + 随会话取消）。
 fn start_playback(
     window: slint::Weak<AppWindow>,
     my_session: u64,
     bvid: String,
-    url: String,
-    audio_url: Option<String>,
+    video_urls: Vec<String>,
+    audio_urls: Vec<String>,
     client: bli_protocol::BiliClient,
     duration_us: i64,
 ) {
     let w_clone = window.clone();
+    USER_WANTS_PLAY.store(false, Ordering::SeqCst);
+    // 音频缓存路径同样按会话隔离，旧会话解码器读旧 inode，互不踩踏
+    if let Ok(mut p) = PENDING_STREAM.lock() {
+        *p = None;
+    }
 
-    // ==================================================================
-    // 边下边播（真正的流式解码）
-    // ==================================================================
-    //
-    // 关键：数据源不再是一个固定长度的 fd，而是 AMediaDataSource +
-    // 自定义 readAt 回调（见 src/stream_source.rs）。
-    //
-    //   · 下载线程边下边写文件，同时推进 SharedBuffer.available
-    //   · 解码线程的 readAt 要数据时，如果还没下到那里就阻塞等待
-    //   · getSize() 在下载中返回 -1（长度未知），下完返回真实长度
-    //
-    // 于是解码器"跟着下载进度走"：下载慢它等，下载快它追。
-    // 一小时的视频也能在首段就绪后立即起播，不需要等整段下完。
-    //
-    // 缓存策略见 src/cache.rs：同一时刻磁盘上只留**当前这一个**视频的
-    // 音视频流。清理发生在 play() 里（切换视频的瞬间，旧解码器已停），
-    // 所以循环 / 重播同一个 bvid 时文件还在，不会重新下载。
-    let path = crate::cache::stream_path(&bvid, 'v');
-    let path_str = path.to_string_lossy().to_string();
+    // 切到本视频时先彻底清掉旧视频残留的半截音频/旧会话资源
+    //（音频缓存只在 probe_content_length 长度精确匹配时才复用）
+    let path = session_stream_path(&bvid, 'v', my_session);
 
-    // 残留的半截文件必须删掉：它会被当成完整视频解析。
-    let _ = std::fs::remove_file(&path);
-
-    // 先问出总长度。
-    // 视频流：边下边播（SharedBuffer + AMediaDataSource 流式解码）。
-    //
-    // spawn_stream_download 内部会先用 Range: bytes=0-0 探出总长度，
-    // 因为 AMediaExtractor 的解封装阶段会调 getSize()，
-    // 返回 -1（未知）会让它一直卡住不返回（实测）。
-    let (buffer, rx_ready) = spawn_stream_download(
+    // 视频流：首段阈值 256KB（moov 仅几百字节 + 前几帧已足够解封装与首帧送显，不必死等 1.5MB！）
+    let (buffer, rx_ready, vcancel) = spawn_stream_download(
         "视频",
         client.clone(),
-        url.clone(),
+        &bvid,
+        video_urls,
         path.clone(),
-        1_500_000,
+        256 * 1024,
+        my_session,
     );
 
     crate::mxprobe::log_public("[Player] 启动边下边播（AMediaDataSource 流式解码）…");
 
-    // 音频流：同样走流式数据源。
-    //
-    // 音频文件小得多（192K 码率下一小时约 86MB，但首段阈值只要 64KB
-    // 就够解出前几个 AAC 帧），所以起播几乎立刻可用。
-    let audio_parts = audio_url.as_ref().map(|au| {
-        let apath = crate::cache::stream_path(&bvid, 'a');
-        let (abuf, arx) = spawn_stream_download(
+    let audio_parts = if !audio_urls.is_empty() {
+        let apath = session_stream_path(&bvid, 'a', my_session);
+        let (abuf, arx, acancel) = spawn_stream_download(
             "音频",
             client.clone(),
-            au.clone(),
+            &bvid,
+            audio_urls,
             apath,
-            64_000,
+            32 * 1024,
+            my_session,
         );
-        (abuf, arx)
-    });
+        Some((abuf, arx, acancel))
+    } else {
+        None
+    };
 
-    // 等首段就绪（12 秒超时）。注意这里**只等首段**，不等整个文件。
-    match rx_ready.recv_timeout(std::time::Duration::from_secs(12)) {
-        Ok(()) => {
-            crate::mxprobe::log_public("[Player] 首段就绪，立即起播（后台继续下载）");
-        }
-        Err(_) => {
-            // 首段没等到：可能是弱网，也可能彻底失败。让解码器自己再等一会，
-            // 这里只记录，不直接判死 —— readAt 会继续阻塞等待下载推进。
+    // 等首段就绪（8 秒超时，不再让网络慢时干等 12s 才动）
+    let ready_deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
+    loop {
+        let rem = ready_deadline.saturating_duration_since(std::time::Instant::now());
+        if rem.is_zero() {
             crate::mxprobe::log_public("[Player] 首段等待超时，交由解码器流式等待");
+            break;
+        }
+        match rx_ready.recv_timeout(rem.min(std::time::Duration::from_millis(300))) {
+            Ok(()) => {
+                crate::mxprobe::log_public("[Player] 首段就绪，立即起播（后台继续下载）");
+                break;
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                if buffer.available_now() >= 16 * 1024 || buffer.is_finished() {
+                    crate::mxprobe::log_public("[Player] 已缓冲 >=16KB，提前起播");
+                    break;
+                }
+                if PLAY_SESSION.load(Ordering::SeqCst) != my_session {
+                    vcancel.store(true, Ordering::Relaxed);
+                    return;
+                }
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                // 下载线程结束（可能已完成也可能失败）；若文件已有数据照样尝试起播
+                break;
+            }
         }
     }
 
     if PLAY_SESSION.load(Ordering::SeqCst) != my_session {
         crate::mxprobe::log_public(&format!("[Session] 会话 {my_session} 已失效，退出"));
+        vcancel.store(true, Ordering::Relaxed);
         return;
     }
 
-    // 3.6 等 Surface 就绪
-    let Some(surface) = wait_surface() else {
-        report_fail(&w_clone, "等待渲染表面超时".into());
+    // 3.6 等 Surface 就绪（返回 RAII NativeWindowRef，引用计数 +1）
+    let Some(win_ref) = wait_surface() else {
+        vcancel.store(true, Ordering::Relaxed);
+        report_fail_for(&w_clone, my_session, "等待渲染表面超时".into());
         return;
     };
-    crate::mxprobe::log_public(&format!("[Player] Surface 就绪: {surface:?}"));
+    crate::mxprobe::log_public("[Player] Surface 就绪");
 
     if PLAY_SESSION.load(Ordering::SeqCst) != my_session {
         crate::mxprobe::log_public(&format!("[Session] 会话 {my_session} 已失效，放弃起播"));
+        vcancel.store(true, Ordering::Relaxed);
         return;
     }
 
-    // 3.7 展现视频层并启动硬解
-    //
-    // 「听视频」开着时不显示画面。解码器照常起（音频要靠它），
-    // 只是视频层保持透明。
     let audio_only = crate::settings::get_bool("audio_only", false);
-    if audio_only {
-        crate::mxprobe::log_public("[AudioOnly] 听视频模式：不显示画面");
-    } else {
+    if !audio_only {
         crate::video_surface::set_visible(true);
     }
 
     // ---- 音频：先于视频启动 ----
-    //
-    // 为什么音频要先起：
-    //   音频是主时钟。视频解码器启动后会读 audio_clock.position_us() 来
-    //   决定每帧是等还是追。如果音频时钟不存在，视频就只能退化成
-    //   "按自己的 PTS 自由跑"，一旦解码抖动就会与声音漂移。
-    //   先起音频，时钟从第一刻就是准的。
-    let shared_clock = if let Some((abuf, arx)) = audio_parts {
-        // 等音频首段（比视频快得多，64KB 阈值通常 <0.5 秒）
-        match arx.recv_timeout(std::time::Duration::from_secs(8)) {
-            Ok(()) => crate::mxprobe::log_public("[Audio] 首段就绪"),
-            Err(_) => crate::mxprobe::log_public("[Audio] 首段等待超时，继续尝试解码"),
+    let shared_clock = if let Some((abuf, arx, acancel)) = audio_parts {
+        if arx.recv_timeout(std::time::Duration::from_secs(4)).is_ok() {
+            crate::mxprobe::log_public("[Audio] 首段就绪");
+        } else if abuf.is_failed() {
+            crate::mxprobe::log_public("[Audio] 音频下载失败，本次将静音播放");
+        } else {
+            crate::mxprobe::log_public("[Audio] 音频首段等待超时，继续尝试解码");
         }
 
-        // ---- 按音轨真实格式打开 AAudio ----
-        let (sr, ch) = crate::audio_decoder::probe_format(abuf.clone());
-        crate::mxprobe::log_public(&format!("[Audio] 按真实格式打开输出: {sr}Hz {ch}ch"));
+        let audio_ready_ok = !abuf.is_failed() && (abuf.available_now() > 0 || abuf.is_finished());
+        if !audio_ready_ok {
+            acancel.store(true, Ordering::Relaxed);
+            crate::mxprobe::log_public("[Audio] 音频不可用，跳过音频解码器，视频独立走时");
+            None
+        } else {
+            let (sr, ch) = crate::audio_decoder::probe_format(abuf.clone(), Some(acancel.clone()));
+            crate::mxprobe::log_public(&format!("[Audio] 按真实格式打开输出: {sr}Hz {ch}ch"));
 
-        match crate::audio_out::AudioOutput::open(sr as u32, ch as u32) {
-            Ok(ao) => {
-                let ao = std::sync::Arc::new(ao);
-                let clock = ao.clock.clone();
+            match crate::audio_out::AudioOutput::open(sr as u32, ch as u32) {
+                Ok(ao) => {
+                    let ao = std::sync::Arc::new(ao);
+                    let clock = ao.clock.clone();
 
-                // 初始让音频处于对齐等待状态，等视频第一帧上屏时解除暂停，音画绝对同步齐发
-                if !audio_only {
-                    clock.set_paused(true);
+                    if !audio_only {
+                        clock.set_paused(true);
+                    }
+
+                    let a_err = move |e: String| {
+                        crate::mxprobe::log_public(&format!("[Audio] 解码失败: {e}"));
+                    };
+
+                    let adec = crate::audio_decoder::AudioDecoder::start(abuf, ao.clone(), a_err);
+                    if let Ok(mut cur) = AUDIO_DECODER.lock() {
+                        if let Some(mut old) = cur.take() {
+                            old.stop();
+                        }
+                        *cur = Some(adec);
+                    }
+                    if let Ok(mut g) = AUDIO_CLOCK.lock() {
+                        if let Some(old_clk) = g.as_ref() {
+                            old_clk.kill();
+                        }
+                        *g = Some(clock.clone());
+                    }
+                    Some(clock)
                 }
-
-                let a_err = move |e: String| {
-                    crate::mxprobe::log_public(&format!("[Audio] 解码失败: {e}"));
-                };
-
-                let adec = crate::audio_decoder::AudioDecoder::start(abuf, ao.clone(), a_err);
-                if let Ok(mut cur) = AUDIO_DECODER.lock() {
-                    *cur = Some(adec);
+                Err(e) => {
+                    crate::mxprobe::log_public(&format!("[Audio] 打开输出失败: {e}（将静音播放）"));
+                    acancel.store(true, Ordering::Relaxed);
+                    None
                 }
-                if let Ok(mut g) = AUDIO_CLOCK.lock() {
-                    *g = Some(clock.clone());
-                }
-                Some(clock)
-            }
-            Err(e) => {
-                crate::mxprobe::log_public(&format!("[Audio] 打开输出失败: {e}（将静音播放）"));
-                None
             }
         }
     } else {
@@ -928,93 +1037,106 @@ fn start_playback(
         None
     };
 
+    if PLAY_SESSION.load(Ordering::SeqCst) != my_session {
+        vcancel.store(true, Ordering::Relaxed);
+        stop_current();
+        return;
+    }
+
     let w_ready = w_clone.clone();
     let w_err = w_clone.clone();
 
-    // 保存缓冲句柄，供回前台重建解码器时复用
     if let Ok(mut g) = CURRENT_BUFFER.lock() {
-        *g = Some(buffer.clone());
+        if let Some(old) = g.replace(buffer.clone()) {
+            old.cancel();
+        }
     }
 
-    crate::mxprobe::log_public(&format!("[Player] 启动解码器: session={my_session}, path={path_str}"));
+    crate::mxprobe::log_public(&format!("[Player] 启动解码器: session={my_session}, path={}", path.display()));
     let clock_for_first_frame = shared_clock.clone();
     let dec = crate::video_decoder::VideoDecoder::start(
         buffer,
         shared_clock.clone(),
-        surface,
+        win_ref,
         move || {
-            crate::mxprobe::log_public("[Player] 首帧成功送显，通知 UI 淡出封面占位图，音频同步开跑");
+            crate::mxprobe::log_public("[Player] 首帧成功送显，通知 UI 淡出封面，音频同步开跑");
             if let Some(ref clk) = clock_for_first_frame {
                 clk.set_paused(false);
             }
             let _ = w_ready.upgrade_in_event_loop(|w| {
                 let mut d = w.get_current_detail();
                 d.is_ready = true;
+                d.load_error = "".into();
                 w.set_current_detail(d);
                 w.set_playback_started(true);
+                w.set_play_paused(false);
             });
         },
         move |e| {
             crate::mxprobe::log_public(&format!("[Player] 解码失败通知: {e}"));
-            report_fail(&w_err, format!("视频解码失败: {e}"));
+            report_fail_for(&w_err, my_session, format!("视频解码失败: {e}"));
         },
     );
 
-    // 音频超时兜底：最多等视频首帧 1.5 秒，若视频首帧仍未解出，自动恢复音频播放
+    // 音频超时兜底：1.5 秒后若视频首帧仍未出来（例如弱网下载慢），先放开音频
     if let Some(ref clk) = shared_clock {
         let clk_timeout = clk.clone();
+        let audio_to_sess = my_session;
         std::thread::spawn(move || {
             std::thread::sleep(std::time::Duration::from_millis(1500));
-            clk_timeout.set_paused(false);
+            if PLAY_SESSION.load(Ordering::SeqCst) == audio_to_sess {
+                clk_timeout.set_paused(false);
+            }
         });
     }
 
     if let Ok(mut cur) = CURRENT.lock() {
+        if let Some(mut old) = cur.take() {
+            old.stop();
+        }
         *cur = Some(dec);
     }
 
-    // ---- 进度回填 ----
-    //
-    // 解码线程每帧更新 last_pts_us，这里用 250ms 定时器搬运到 UI。
-    // 为什么不每帧推：30fps 意味着每秒 30 次跨线程 event_loop 调用，
-    // 在低端机上会和渲染抢 UI 线程。进度条人眼只需要 ~4Hz。
     spawn_progress_poller(w_clone.clone(), my_session, duration_us);
 }
 
 /// 评论分页状态。
-///
-/// PiliPlus 用一个 nextOffset 字符串 + isEnd 标志维护（见
-/// lib/pages/common/reply/reply_controller.dart:handlePagination）。
-/// 我们走 REST，登录态下用 pn 翻页，未登录用 pagination_str 偏移，
-/// 两种都要记，所以两个都存。
-#[derive(Default)]
 struct CommentPage {
-    /// 已加载到第几页（登录路径用）
     pn: u32,
-    /// 下一页的 offset（未登录路径用）
     next_offset: String,
-    /// 还有没有更多
     has_more: bool,
-    /// 服务端报的总条数
     total: u64,
-    /// 排序：0 = 按时间，1 = 按热度
     sort: u32,
+    in_flight: bool,
+    gen: u64,
+}
+
+impl Default for CommentPage {
+    fn default() -> Self {
+        Self {
+            pn: 0,
+            next_offset: String::new(),
+            has_more: true,
+            total: 0,
+            sort: 1,
+            in_flight: false,
+            gen: 0,
+        }
+    }
 }
 
 static COMMENT_STATE: Mutex<CommentPage> = Mutex::new(CommentPage {
     pn: 0,
     next_offset: String::new(),
-    has_more: false,
+    has_more: true,
     total: 0,
     sort: 1,
+    in_flight: false,
+    gen: 0,
 });
+static COMMENT_GEN: AtomicU64 = AtomicU64::new(1);
 
-/// 拉评论第一页并上屏。登录 / 退出 / 发评论之后都调它重刷。
-///
-/// 为什么要整份重拉而不是本地补一条：
-///   未登录时接口只给 3 条热门评论，而且 reply_control 里没有 location
-///   （IP 属地）。登录之后同一条评论会带属地，列表也变成 20 条/页。
-///   本地插入会漏掉服务端算好的字段（相对时间、等级徽章、楼中楼预置）。
+/// 拉评论第一页并上屏。登录 / 退出 / 发评论 / 切换排序后调它重刷。
 pub fn spawn_comment_load(
     window: slint::Weak<AppWindow>,
     client: bli_protocol::BiliClient,
@@ -1022,13 +1144,27 @@ pub fn spawn_comment_load(
     owner_mid: u64,
     session: u64,
 ) {
-    // 重置分页游标（保留当前排序）：这是"从头加载"
-    let keep_sort = COMMENT_STATE.lock().map(|g| g.sort).unwrap_or(1);
-    if let Ok(mut g) = COMMENT_STATE.lock() {
-        *g = CommentPage::default();
-        g.sort = keep_sort;
-    }
-    spawn_comment_page(window, client, aid, owner_mid, session, true);
+    let (sort, gen) = {
+        let mut g = COMMENT_STATE.lock().unwrap_or_else(|e| e.into_inner());
+        let keep_sort = g.sort;
+        let gen = COMMENT_GEN.fetch_add(1, Ordering::SeqCst) + 1;
+        *g = CommentPage {
+            sort: keep_sort,
+            in_flight: true,
+            gen,
+            ..CommentPage::default()
+        };
+        (g.sort, g.gen)
+    };
+
+    // 重拉第一页时把 UI 的 loading 标志与错误态清干净
+    let w_ui = window.clone();
+    let _ = w_ui.upgrade_in_event_loop(|w| {
+        w.set_comments_loading_more(true);
+        w.set_comments_has_more(true);
+    });
+
+    spawn_comment_page(window, client, aid, owner_mid, session, gen, sort, 1, String::new(), true);
 }
 
 /// 加载下一页（下拉到底部时调）。
@@ -1039,87 +1175,74 @@ pub fn load_more_comments(client: bli_protocol::BiliClient) {
     }
     let owner = CURRENT_OWNER.load(Ordering::SeqCst);
     let session = PLAY_SESSION.load(Ordering::SeqCst);
-
-    let has_more = COMMENT_STATE.lock().map(|g| g.has_more).unwrap_or(false);
-    if !has_more {
-        crate::mxprobe::log_public("[Comment] 没有更多评论了");
-        return;
-    }
-
     let Some(window) = crate::login::global_window() else {
         return;
     };
-    // 通知 UI 进入"加载中"
-    if let Some(w) = window.upgrade() {
+
+    let (pn, next_offset, sort, gen) = {
+        let mut g = COMMENT_STATE.lock().unwrap_or_else(|e| e.into_inner());
+        if g.in_flight || !g.has_more || g.pn == 0 {
+            return;
+        }
+        g.in_flight = true;
+        (g.pn + 1, g.next_offset.clone(), g.sort, g.gen)
+    };
+
+    let w_ui = window.clone();
+    let _ = w_ui.upgrade_in_event_loop(|w| {
         w.set_comments_loading_more(true);
-    }
-    spawn_comment_page(window, client, aid, owner, session, false);
+    });
+
+    spawn_comment_page(window, client, aid, owner, session, gen, sort, pn, next_offset, false);
 }
 
-/// 真正干活的分页加载。
-///
-/// `fresh` 为 true 表示覆盖（第一页），false 表示追加。
+/// 真正干活的分页加载（所有游标与代数在发起时同步捕获，绝不进子线程后再读共享状态）。
 fn spawn_comment_page(
     window: slint::Weak<AppWindow>,
     client: bli_protocol::BiliClient,
     aid: u64,
     owner_mid: u64,
     session: u64,
+    gen: u64,
+    sort: u32,
+    pn: u32,
+    next_offset: String,
     fresh: bool,
 ) {
     std::thread::spawn(move || {
         let rt = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
             Ok(r) => r,
-            Err(_) => return,
+            Err(_) => {
+                mark_comment_load_failed(&window, session, gen, false);
+                return;
+            }
         };
 
         let auth = crate::login::current();
         let is_login = auth.as_ref().map(|a| a.is_logged_in()).unwrap_or(false);
-
-        // 取出本轮要用的游标与排序
-        let (pn, next_offset, sort) = {
-            let Ok(g) = COMMENT_STATE.lock() else {
-                return;
-            };
-            if fresh {
-                (1u32, String::new(), g.sort)
-            } else {
-                (g.pn + 1, g.next_offset.clone(), g.sort)
-            }
-        };
-
-        let json = match rt.block_on(bli_protocol::auth::comments_page(
-            &client.raw_http(),
+        let res = rt.block_on(bli_protocol::auth::comments_page(
+            &client,
             auth.as_ref(),
             aid,
             sort,
             pn,
             &next_offset,
-        )) {
+        ));
+
+        let json = match res {
             Ok(j) => j,
             Err(e) => {
                 crate::mxprobe::log_public(&format!("[Comment] 第 {pn} 页拉取失败: {e}"));
-                if let Some(w) = window.upgrade() {
-                    w.set_comments_loading_more(false);
-                }
+                mark_comment_load_failed(&window, session, gen, false);
                 return;
             }
         };
 
-        if PLAY_SESSION.load(Ordering::SeqCst) != session {
-            return;
-        }
-
         let code = json.get("code").and_then(|c| c.as_i64()).unwrap_or(-1);
         if code != 0 {
-            let msg = json
-                .get("message")
-                .and_then(|m| m.as_str())
-                .unwrap_or("未知错误");
+            let msg = json.get("message").and_then(|m| m.as_str()).unwrap_or("未知错误");
             crate::mxprobe::log_public(&format!("[Comment] 第 {pn} 页返回 code={code}: {msg}"));
-            if let Some(w) = window.upgrade() {
-                w.set_comments_loading_more(false);
-            }
+            mark_comment_load_failed(&window, session, gen, false);
             return;
         }
 
@@ -1127,16 +1250,25 @@ fn spawn_comment_page(
         let (has_more, next_off) = bli_protocol::auth::parse_page_state(&json, pn);
         let total = json["data"]["page"]["count"].as_u64().unwrap_or(0);
 
-        {
-            let Ok(mut g) = COMMENT_STATE.lock() else {
-                return;
-            };
-            g.pn = pn;
-            g.next_offset = next_off;
-            g.has_more = has_more;
-            if total > 0 {
-                g.total = total;
+        // 在锁内原子校验代数与会话，并更新游标、释放 in_flight
+        let (accept, cur_has_more, cur_total) = {
+            let mut g = COMMENT_STATE.lock().unwrap_or_else(|e| e.into_inner());
+            if g.gen != gen || PLAY_SESSION.load(Ordering::SeqCst) != session {
+                (false, g.has_more, g.total)
+            } else {
+                g.pn = pn;
+                g.next_offset = next_off;
+                g.has_more = has_more;
+                g.in_flight = false;
+                if total > 0 {
+                    g.total = total;
+                }
+                (true, g.has_more, g.total)
             }
+        };
+
+        if !accept {
+            return;
         }
 
         crate::mxprobe::log_public(&format!(
@@ -1144,11 +1276,7 @@ fn spawn_comment_page(
             items.len()
         ));
 
-        let face_urls: Vec<String> = items.iter().map(|c| c.user_face.clone()).collect();
-
-        // 注意：CommentItemData 里含 ModelRc，ModelRc **不是 Send**，
-        // 不能在后台线程构造。这里只把纯数据的 RawComment 送过去，
-        // 到 UI 线程再转成模型。
+        // 携带 rpid 字符串与头像 URL，回填头像时按 rpid 精确匹配，不再按行号盲写！
         let raw: Vec<RawComment> = items
             .into_iter()
             .map(|c| RawComment {
@@ -1168,16 +1296,21 @@ fn spawn_comment_page(
             })
             .collect();
 
-        let w_list = window.clone();
+        let faces: Vec<(String, String)> = raw
+            .iter()
+            .filter(|c| !c.user_face.is_empty())
+            .map(|c| (c.rpid.to_string(), c.user_face.clone()))
+            .collect();
+
         let _ = window.upgrade_in_event_loop(move |w| {
+            if PLAY_SESSION.load(Ordering::SeqCst) != session || COMMENT_GEN.load(Ordering::SeqCst) != gen {
+                return;
+            }
             if fresh {
                 let rows: Vec<CommentItemData> = raw.into_iter().map(raw_to_ui).collect();
                 let model = VecModel::from(rows);
                 w.set_video_comments(ModelRc::new(Rc::new(model)));
             } else {
-                // 追加：读出现有行、拼上新行、整份重设。
-                // Slint 的 VecModel 交给 ModelRc 后没有"push 一行"的安全入口，
-                // set_row_data 只能改已有行。20 条/页时重建代价是几毫秒。
                 let model = w.get_video_comments();
                 let mut merged: Vec<CommentItemData> =
                     Vec::with_capacity(model.row_count() + raw.len());
@@ -1192,43 +1325,40 @@ fn spawn_comment_page(
             }
 
             w.set_comments_loading_more(false);
-            let (has_more, total) = COMMENT_STATE
-                .lock()
-                .map(|g| (g.has_more, g.total))
-                .unwrap_or((false, 0));
-            w.set_comments_has_more(has_more);
-            // 标题显示的必须是**服务端总数**，不是已加载条数。
-            // 用已加载条数会变成"下拉一次、数字涨一次"，看起来像故障。
-            if total > 0 {
-                w.set_comments_total(total as i32);
+            w.set_comments_has_more(cur_has_more);
+            if cur_total > 0 {
+                w.set_comments_total(cur_total as i32);
             }
         });
 
-        // 头像按新行的起始索引回填
-        let base = if fresh {
-            0
-        } else {
-            window.upgrade().map(|w| w.get_video_comments().row_count()).unwrap_or(0)
-                .saturating_sub(face_urls.len())
-        };
-        spawn_comment_faces_from(w_list, face_urls, session, base);
+        if !faces.is_empty() {
+            spawn_comment_faces_by_rpid(window.clone(), faces, session, gen);
+        }
     });
 }
 
-/// 切换评论排序并重新拉第一页。
-///
-/// sort: 0 = 按时间（最新在前），1 = 按热度。
-///
-/// 为什么必须有这个入口：
-///   按热度排序时，刚发的评论几乎排在最后，用户发完往下翻几十页
-///   都看不到，会以为没发出去（实测用户就是这么反馈的）。
-///   切到"按时间"就能在第一页看到自己刚发的。
+/// 网络或业务码失败时复位加载状态（通过 upgrade_in_event_loop 切到 UI 线程，绝不跨线程 Weak::upgrade）。
+fn mark_comment_load_failed(window: &slint::Weak<AppWindow>, session: u64, gen: u64, _fresh: bool) {
+    // 只有在当前代数仍然有效时才释放 in_flight（若是旧代数请求失败，新请求正在跑，不能抢它的 in_flight）
+    {
+        let mut g = COMMENT_STATE.lock().unwrap_or_else(|e| e.into_inner());
+        if g.gen == gen {
+            g.in_flight = false;
+        }
+    }
+    let w = window.clone();
+    let _ = w.upgrade_in_event_loop(move |ui| {
+        if PLAY_SESSION.load(Ordering::SeqCst) == session && COMMENT_GEN.load(Ordering::SeqCst) == gen {
+            ui.set_comments_loading_more(false);
+        }
+    });
+}
+
+/// 切换评论排序并重新拉第一页。sort: 0 = 按时间（最新在前），1 = 按热度。
 pub fn set_comment_sort(client: bli_protocol::BiliClient, sort: i32) {
     let sort = if sort == 0 { 0u32 } else { 1u32 };
     {
-        let Ok(mut g) = COMMENT_STATE.lock() else {
-            return;
-        };
+        let mut g = COMMENT_STATE.lock().unwrap_or_else(|e| e.into_inner());
         g.sort = sort;
     }
     crate::mxprobe::log_public(&format!(
@@ -1276,38 +1406,6 @@ pub fn current_aid() -> u64 {
     CURRENT_AID.load(Ordering::SeqCst)
 }
 
-/// 按昵称反查评论 rpid，供 reply/add 定位。
-///
-/// 为什么 UI 只传昵称、由这里反查：
-///   Slint 的 callback 参数是值语义，把 rpid 直接传出去要多加一个
-///   callback 重载；而且用户点"回复"时的目标是**看得见的昵称**，
-///   用昵称当入口更符合意图。真实 rpid 从模型里读 —— 昵称会重名，
-///   但反查走的是"最近一次加载的列表"，同一页里重名极少见。
-///
-/// 找不到就返回 (0,0)：那就是发一条顶层评论，不会发错人。
-pub fn resolve_reply_target(name: &str) -> (u64, u64) {
-    let Some(window) = crate::login::global_window() else {
-        return (0, 0);
-    };
-    let Some(w) = window.upgrade() else {
-        return (0, 0);
-    };
-    let model = w.get_video_comments();
-    for i in 0..model.row_count() {
-        if let Some(row) = model.row_data(i) {
-            if row.user_name == name {
-                let rpid = row.rpid as u64;
-                // root 和 parent 都传它：B 站一层回复的语义是
-                // root=父评论 rpid, parent=被回复评论 rpid。
-                // 回复一级评论时两者相同。
-                return (rpid, rpid);
-            }
-        }
-    }
-    crate::mxprobe::log_public(&format!("[Comment] 找不到 {name} 的 rpid，按顶层评论发送"));
-    (0, 0)
-}
-
 /// RawComment → UI 模型行。
 ///
 /// 必须是**顶层函数**，不能写成闭包。
@@ -1321,7 +1419,7 @@ fn raw_to_ui(c: RawComment) -> CommentItemData {
     let sub_replies: Vec<slint::SharedString> =
         c.sub_contents.iter().map(|s| s.as_str().into()).collect();
     CommentItemData {
-        rpid: c.rpid as i32,
+        rpid: c.rpid.to_string().into(),
         user_name: c.user_name.into(),
         user_face: Image::default(),
         content: c.content.into(),
@@ -1337,58 +1435,45 @@ fn raw_to_ui(c: RawComment) -> CommentItemData {
     }
 }
 
-/// 评论头像批量下载并逐条回填。
-///
-/// 为什么要单独一个函数、还要带 session：
-///   用户在评论区翻着，切走了视频，这些下载中的头像必须能自我终止，
-///   否则会往已经换掉的列表里写数据（表现为新视频评论区混进旧头像）。
-/// 评论头像批量下载并逐条回填。
-///
-/// `index_of` 把 urls 的下标映射成模型行号。
-///
-/// 为什么需要映射而不是直接用 urls 的下标：
-///   第一页时模型行号 == urls 下标；
-///   但"加载更多"是往同一个模型追加，第二页的第一个头像应该写进
-///   第 20 行，不是第 0 行。上一版直接拿 enumerate 的下标去
-///   set_row_data，翻页后头像会全串到前 20 条上。
-///
-/// 用闭包而不是 base 整数：调用方可以在 UI 线程里按当时的
-/// row_count 动态算，避免"下载期间又追加了一页"导致错位。
-fn spawn_comment_faces_from(
+/// 评论头像批量下载并按 rpid 精确回填（绝不按行号错位覆盖其它页头像）。
+fn spawn_comment_faces_by_rpid(
     window: slint::Weak<AppWindow>,
-    urls: Vec<String>,
+    faces: Vec<(String, String)>,
     session: u64,
-    base: usize,
+    gen: u64,
 ) {
     std::thread::spawn(move || {
-        let rt = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
-            Ok(r) => r,
-            Err(_) => return,
-        };
-
-        for (idx, url) in urls.iter().enumerate() {
-            if url.is_empty() {
-                continue;
+        for (rpid_str, url) in faces {
+            if PLAY_SESSION.load(Ordering::SeqCst) != session
+                || COMMENT_GEN.load(Ordering::SeqCst) != gen
+            {
+                return;
             }
-            // 会话失效就别再往旧列表写了
-            if PLAY_SESSION.load(Ordering::SeqCst) != session {
+            let Some((w, h, rgba)) = fetch_rgba_square(&url) else {
+                continue;
+            };
+            if PLAY_SESSION.load(Ordering::SeqCst) != session
+                || COMMENT_GEN.load(Ordering::SeqCst) != gen
+            {
                 return;
             }
 
-            let Some((w, h, rgba)) = rt.block_on(download_raw_image(url)) else {
-                continue;
-            };
-
-            let target = base + idx;
-            let w_ui = window.clone();
-            let _ = w_ui.upgrade_in_event_loop(move |ui| {
-                // 通过 AppWindow 重新取当前模型，避免跨线程持有 ModelRc
+            let _ = window.upgrade_in_event_loop(move |ui| {
+                if PLAY_SESSION.load(Ordering::SeqCst) != session
+                    || COMMENT_GEN.load(Ordering::SeqCst) != gen
+                {
+                    return;
+                }
                 let model = ui.get_video_comments();
-                if target < model.row_count() {
-                    if let Some(mut row) = model.row_data(target) {
+                for i in 0..model.row_count() {
+                    let Some(mut row) = model.row_data(i) else {
+                        continue;
+                    };
+                    if row.rpid.as_str() == rpid_str.as_str() {
                         let buf = SharedPixelBuffer::<Rgba8Pixel>::clone_from_slice(&rgba, w, h);
                         row.user_face = Image::from_rgba8(buf);
-                        model.set_row_data(target, row);
+                        model.set_row_data(i, row);
+                        break;
                     }
                 }
             });
@@ -1396,74 +1481,82 @@ fn spawn_comment_faces_from(
     });
 }
 
-/// 启动一个流式下载任务，返回（可读缓冲、首段就绪接收端）。
+/// 会话级流文件路径：v_<bvid>_<session>.m4s。
+/// 每个会话独立 inode，旧解码器异步 join 期间即使还在读旧文件也绝不会读到新会话正在写入的数据。
+fn session_stream_path(bvid: &str, kind: char, session: u64) -> std::path::PathBuf {
+    crate::cache::video_dir().join(format!("{kind}_{bvid}_{session}.m4s"))
+}
+
+/// 查找同 bvid 同类型已有的完整缓存并硬链接到本次会话路径（省流量且不动旧 inode）。
+/// 若存在旧会话残留的不同内容文件则顺手清掉。
+fn link_cached_if_any(bvid: &str, kind: char, session: u64, total: Option<u64>, dest: &std::path::Path) {
+    let prefix = format!("{kind}_{bvid}_");
+    if let Ok(entries) = std::fs::read_dir(crate::cache::video_dir()) {
+        for e in entries.flatten() {
+            let name = e.file_name().to_string_lossy().to_string();
+            if !name.starts_with(&prefix) || !name.ends_with(".m4s") {
+                continue;
+            }
+            if e.path() == dest {
+                continue;
+            }
+            if let Some(total) = total {
+                let len = e.metadata().map(|m| m.len()).unwrap_or(0);
+                if len == total && total > 0 {
+                    // 硬链接同一 inode（旧解码器若在播也只是只读，而本文件已下完只读，绝对安全）
+                    if std::fs::hard_link(e.path(), dest).is_ok() {
+                        crate::mxprobe::log_public(&format!(
+                            "[Cache] 复用已有完整流缓存（硬链接零拷贝）: {name}"
+                        ));
+                        break;
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// 启动一个流式下载任务（2MB 有界分块顺序写盘 + 多 URL/镜像自动轮换 + 随时取消）。
 ///
-/// 音视频共用这套逻辑：探长度 → 建 SharedBuffer → 带续传重试的后台下载。
-/// 抽出来之前这段代码在 start_playback 里内联，接音轨时无处安放。
+/// 返回 `(可读缓冲, 首段就绪接收端, 取消标志)`。
+/// - 命中完整本地缓存（文件大小 == Content-Length）直接复用，绝不删除重下；
+/// - 分块请求只接受 HTTP 206（严格拒绝 Akamai 越界时返回的 200 全量内容污染文件）；
+/// - 任何分块失败后自动切换主/备用/镜像 URL 并从未写完的字节偏移继续，绝不清零已下载进度；
+/// - 会话切换或退出详情页时 `cancel` 置位，下载线程立即中断并退出。
 fn spawn_stream_download(
     label: &'static str,
     client: bli_protocol::BiliClient,
-    url: String,
+    bvid: &str,
+    urls: Vec<String>,
     path: std::path::PathBuf,
     first_chunk_threshold: u64,
+    session: u64,
 ) -> (
     std::sync::Arc<crate::stream_source::SharedBuffer>,
     std::sync::mpsc::Receiver<()>,
+    std::sync::Arc<AtomicBool>,
 ) {
-    // 探总长度（只花 1 字节）
-    let total_len = {
-        match tokio::runtime::Builder::new_current_thread().enable_all().build() {
-            Ok(rt) => rt.block_on(client.probe_content_length(&url)),
-            Err(_) => None,
-        }
-    };
-    match total_len {
-        Some(n) => crate::mxprobe::log_public(&format!(
-            "[{label}] 总长度 {:.1} MB",
-            n as f64 / 1_048_576.0
-        )),
-        None => crate::mxprobe::log_public(&format!("[{label}] 未能探测总长度")),
+    let cancel = std::sync::Arc::new(AtomicBool::new(false));
+    if let Ok(mut g) = DOWNLOAD_CANCELS.lock() {
+        g.push(cancel.clone());
+        // 防止 Vec 无限增长：清理已置位的旧标志
+        g.retain(|c| !c.load(Ordering::Relaxed) || std::sync::Arc::strong_count(c) > 1);
     }
 
-    // ---- 命中完整缓存就不下载 ----
-    //
-    // 判据：磁盘上已有文件的大小 == 远端 Content-Length。
-    //
-    // 为什么这个判据是可靠的：文件名是 v_<bvid>.m4s，bvid 唯一确定一个视频；
-    // 同一个 bvid 的播放地址（playurl 签名）会变，但内容是同一份流。
-    // 长度完全相等说明上次已经下完，直接当成品用。
-    //
-    // 意义：循环播放 / 播完重播 / 退出详情页再进来，这几种最常见的场景
-    // 全部变成「零流量 + 首帧立刻出来」。这正是用户要的那条缓存策略。
-    //
-    // 注意长度对不上时**必须删除**再重下：半截文件会被当成完整视频解析，
-    // 表现为播到某个点画面冻住（extractor 读到文件尾就发 EOS）。
-    let cached_len = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
-    if let Some(total) = total_len {
-        if cached_len == total && total > 0 {
-            crate::mxprobe::log_public(&format!(
-                "[{label}] 命中完整缓存 {:.1} MB，跳过下载",
-                total as f64 / 1_048_576.0
-            ));
-            let buffer = crate::stream_source::SharedBuffer::new(path.clone(), total_len);
-            buffer.finish(total);
-            let (tx_ready, rx_ready) = std::sync::mpsc::sync_channel::<()>(1);
-            // 立刻发"首段就绪"，让起播流程不用等那 12 秒超时
-            let _ = tx_ready.send(());
-            return (buffer, rx_ready);
-        }
-    }
-
-    let _ = std::fs::remove_file(&path);
-    let buffer = crate::stream_source::SharedBuffer::new(path.clone(), total_len);
-
+    // 先把已知本地文件大小查出来（探测长度期间就能先知道）
+    let initial_cached_len = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+    let buffer = crate::stream_source::SharedBuffer::new(path.clone(), None);
     let (tx_ready, rx_ready) = std::sync::mpsc::sync_channel::<()>(1);
+
     let buffer_dl = buffer.clone();
-    let client_dl = client;
-    let url_dl = url;
-    let path_dl = path;
+    let cancel_dl = cancel.clone();
+    let path_dl = path.clone();
+    let urls_dl = urls;
+    let bvid_for_link = bvid.clone();
+    let kind_char: char = if label == "视频" { 'v' } else { 'a' };
 
     std::thread::spawn(move || {
+        use std::sync::atomic::Ordering as AtomOrd;
         let rt_dl = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
             Ok(r) => r,
             Err(e) => {
@@ -1473,72 +1566,176 @@ fn spawn_stream_download(
             }
         };
 
-        // 带断点续传的重试循环。
-        //
-        // CDN 长连接会中途掐断（error decoding response body）。
-        // 一小时的视频要连续下几十 MB，单次请求几乎不可能不断。
-        const MAX_RETRY: u32 = 6;
-        let mut retry = 0u32;
-        let mut last_size = 0u64;
-        let mut stall = 0u32;
+        // ---- 1. 探测总长度（多 URL 重试）----
+        let mut total_len = rt_dl.block_on(client.probe_content_length_multi(&urls_dl, Some(&cancel_dl)));
+        if total_len.is_none() && !cancel_dl.load(AtomOrd::Relaxed) {
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            total_len = rt_dl.block_on(client.probe_content_length_multi(&urls_dl, Some(&cancel_dl)));
+        }
+        match total_len {
+            Some(n) => crate::mxprobe::log_public(&format!(
+                "[{label}] 总长度 {:.1} MB",
+                n as f64 / 1_048_576.0
+            )),
+            None => crate::mxprobe::log_public(&format!("[{label}] 未能探测总长度（可能网络受限）")),
+        }
+
+        // ---- 2. 完整缓存命中直接复用 ----
+        link_cached_if_any(&bvid_for_link, kind_char, session, total_len, &path_dl);
+        let initial_cached_len = std::fs::metadata(&path_dl).map(|m| m.len()).unwrap_or(initial_cached_len);
+        if let Some(total) = total_len {
+            if initial_cached_len == total && total > 0 {
+                crate::mxprobe::log_public(&format!(
+                    "[{label}] 命中完整缓存 {:.1} MB，跳过下载",
+                    total as f64 / 1_048_576.0
+                ));
+                buffer_dl.set_total(total);
+                buffer_dl.finish(total);
+                let _ = tx_ready.send(());
+                return;
+            }
+        }
+
+        // 长度不匹配（或已硬链接复用了别的文件但这里不复用）→ 确保从零干净起写
+        let cur_len = std::fs::metadata(&path_dl).map(|m| m.len()).unwrap_or(0);
+        if cur_len != 0 && total_len.map(|t| cur_len != t).unwrap_or(true) {
+            let _ = std::fs::remove_file(&path_dl);
+        }
+        // 顺手清理同 bvid 其它会话留下的完整/半截文件（此时硬链接已建立，inode 引用计数 >1 不丢数据）
+        cleanup_stale_session_files(&bvid_for_link, kind_char, &path_dl);
+
+        const CHUNK_SIZE: u64 = 2 * 1024 * 1024; // 2 MB 有界分段
+        let mut cursor: u64 = 0;
+        let mut tx_opt = Some(tx_ready);
+        let mut consecutive_failures: u32 = 0;
+        let mut total_ready_sent = false;
 
         loop {
-            let start_size = path_dl.metadata().map(|m| m.len()).unwrap_or(0);
-            let tx2 = tx_ready.clone();
+            if cancel_dl.load(AtomOrd::Relaxed)
+                || PLAY_SESSION.load(AtomOrd::Relaxed) != session
+            {
+                crate::mxprobe::log_public(&format!("[{label}] 会话已切换/取消，停止下载"));
+                buffer_dl.cancel();
+                return;
+            }
 
-            let res = rt_dl.block_on(client_dl.download_stream_to_file_from(
-                &url_dl,
-                &path_dl,
-                start_size,
-                first_chunk_threshold,
-                move || {
-                    let _ = tx2.send(());
-                },
-            ));
-
-            match res {
-                Ok(_written) => {
-                    let total = path_dl.metadata().map(|m| m.len()).unwrap_or(0);
+            // 若已知总长且已下完
+            if let Some(total) = total_len {
+                if cursor >= total {
+                    buffer_dl.finish(total);
+                    if let Some(tx) = tx_opt.take() {
+                        let _ = tx.send(());
+                    }
                     crate::mxprobe::log_public(&format!(
                         "[{label}] 下载完成 {:.1} MB",
                         total as f64 / 1_048_576.0
                     ));
-                    buffer_dl.finish(total);
                     return;
                 }
-                Err(e) => {
-                    let now_size = path_dl.metadata().map(|m| m.len()).unwrap_or(0);
-                    let delta = now_size.saturating_sub(buffer_dl.available_now());
-                    if delta > 0 {
-                        buffer_dl.advance(delta);
+            }
+
+            let end = match total_len {
+                Some(total) => (cursor + CHUNK_SIZE).min(total),
+                None => cursor + CHUNK_SIZE,
+            };
+
+            let buffer_prog = buffer_dl.clone();
+            let res = rt_dl.block_on(client.download_stream_chunk(
+                &urls_dl,
+                &path_dl,
+                cursor,
+                end,
+                &cancel_dl,
+                &|abs_pos: u64| {
+                    // 实时推进可读边界（回调传的是绝对文件位置）
+                    buffer_prog.advance_to(abs_pos);
+                },
+            ));
+
+            match res {
+                Ok(w) => {
+                    consecutive_failures = 0;
+                    let prev_cursor = cursor;
+                    // 以文件真实连续写入长度为准，确保游标/缓冲/磁盘完全一致
+                    let disk_now = std::fs::metadata(&path_dl).map(|m| m.len()).unwrap_or(cursor);
+                    if disk_now > cursor {
+                        cursor = disk_now;
+                        buffer_dl.advance_to(cursor);
                     }
 
-                    if now_size > last_size {
-                        stall = 0;
-                        last_size = now_size;
-                    } else {
-                        stall += 1;
+                    let expected_len = end.saturating_sub(prev_cursor);
+                    if !total_ready_sent
+                        && (cursor >= first_chunk_threshold
+                            || cursor >= 32 * 1024
+                            || total_len.map(|t| cursor >= t).unwrap_or(false))
+                    {
+                        total_ready_sent = true;
+                        if let Some(tx) = tx_opt.take() {
+                            let _ = tx.send(());
+                        }
                     }
 
-                    retry += 1;
-                    crate::mxprobe::log_public(&format!(
-                        "[{label}] 中断({e})，已下载 {:.1} MB，第 {retry} 次重试",
-                        now_size as f64 / 1_048_576.0
-                    ));
-
-                    if retry >= MAX_RETRY || stall >= 3 {
-                        crate::mxprobe::log_public(&format!("[{label}] 重试耗尽，放弃"));
-                        buffer_dl.fail();
+                    // 未知总长时：请求区间未拿满说明服务端已吐完所有字节，就是真实 EOF
+                    if total_len.is_none() && (w == 0 || w < expected_len) {
+                        let final_size = std::fs::metadata(&path_dl).map(|m| m.len()).unwrap_or(cursor);
+                        buffer_dl.finish(final_size);
+                        if let Some(tx) = tx_opt.take() {
+                            let _ = tx.send(());
+                        }
+                        crate::mxprobe::log_public(&format!(
+                            "[{label}] 未知长度流下载结束 {:.1} MB",
+                            final_size as f64 / 1_048_576.0
+                        ));
                         return;
                     }
 
-                    std::thread::sleep(std::time::Duration::from_millis(500 * retry as u64));
+                    // 若已知总长但实际磁盘文件没增长（异常情况），按失败退避处理防死循环
+                    if total_len.is_some() && cursor == prev_cursor {
+                        consecutive_failures += 1;
+                        std::thread::sleep(std::time::Duration::from_millis(300));
+                    }
+                }
+                Err(e) => {
+                    if cancel_dl.load(AtomOrd::Relaxed)
+                        || PLAY_SESSION.load(AtomOrd::Relaxed) != session
+                    {
+                        buffer_dl.cancel();
+                        return;
+                    }
+                    // 失败期间可能已经写入了部分字节：以磁盘文件真实连续大小为游标继续（前提是游标单调递增且不超当前段末尾）
+                    let disk_len = std::fs::metadata(&path_dl).map(|m| m.len()).unwrap_or(cursor);
+                    // 注意：预分配未写部分可能造成文件长度大于已写长度？不，OpenOptions 没有 set_len，
+                    // 文件长度严格等于实际已写最大偏移，因此 disk_len 就是已写入的最大字节位置！
+                    if disk_len > cursor {
+                        cursor = disk_len;
+                        buffer_dl.advance_to(cursor);
+                    }
+
+                    consecutive_failures += 1;
+                    crate::mxprobe::log_public(&format!(
+                        "[{label}] 分块 [{cursor}..{end}) 下载受阻({e})，第 {consecutive_failures} 次换源重试（已下 {:.1} MB）",
+                        cursor as f64 / 1_048_576.0
+                    ));
+
+                    // 累计失败过多（例如充电专属视频 403 永远拿不到）时放弃，防止无限空转
+                    if consecutive_failures >= 20 {
+                        crate::mxprobe::log_public(&format!("[{label}] 连续失败 20 次，放弃下载"));
+                        buffer_dl.fail();
+                        // 通知 ready 接收端释放等待，让它走失败分支报错
+                        if let Some(tx) = tx_opt.take() {
+                            let _ = tx.send(());
+                        }
+                        return;
+                    }
+
+                    let backoff_ms = (250 * consecutive_failures.min(8) as u64).min(2000);
+                    std::thread::sleep(std::time::Duration::from_millis(backoff_ms));
                 }
             }
         }
     });
 
-    (buffer, rx_ready)
+    (buffer, rx_ready, cancel)
 }
 
 /// 播完了：按用户设置在「暂停 / 单个循环 / 自动连播」之间选择。
@@ -1552,7 +1749,23 @@ fn spawn_stream_download(
 /// 为什么「单个循环」优先于「自动连播」：
 ///   用户开了循环就是想反复看这一个，这时还跳下一个明显违背意图。
 ///   UI 侧已经让 loop_single / loop_list 互斥，这里只处理优先级。
-fn on_playback_ended(window: slint::Weak<AppWindow>) {
+fn freeze_decoders_at_end() {
+    if let Ok(cur) = CURRENT.lock() {
+        if let Some(d) = cur.as_ref() {
+            d.controls.set_paused(true);
+        }
+    }
+    if let Some(clk) = AUDIO_CLOCK.lock().ok().and_then(|g| g.clone()) {
+        clk.set_paused(true);
+    }
+}
+
+fn on_playback_ended(window: slint::Weak<AppWindow>, end_session: u64) {
+    // 进入任何处理前确认会话未变（防止旧视频结束事件切走新视频）
+    if PLAY_SESSION.load(Ordering::SeqCst) != end_session {
+        return;
+    }
+
     let loop_single = crate::settings::get_bool("loop_single", false);
     let loop_list = crate::settings::get_bool("loop_list", false);
     let pause_at_end = crate::settings::get_bool("pause_at_end", false);
@@ -1563,23 +1776,23 @@ fn on_playback_ended(window: slint::Weak<AppWindow>) {
     ));
 
     let cur_bvid = CURRENT_BVID.lock().ok().and_then(|g| g.clone());
-    // 四个开关在 UI 侧已经互斥，这里按"选中了哪一个"直接分派。
-    //
-    // 用 if/else if 而不是一堆并列 if + ||：
-    //   互斥是**约束**，不是巧合。写成并列的 `if auto_next || loop_list`
-    //   会让后来读代码的人以为这两项可以同开，进而把互斥逻辑改坏。
-    //   这里保持"只可能命中一个分支"的结构，约束在代码里可见。
     if loop_single {
         match cur_bvid {
             Some(bvid) => {
+                if PLAY_SESSION.load(Ordering::SeqCst) != end_session {
+                    return;
+                }
                 crate::mxprobe::log_public("[End] 单个循环：重播当前视频");
-                // 循环**必须**真的起播，不能尊重 auto_play。
                 play(window, bvid, true);
             }
-            None => crate::mxprobe::log_public("[End] 单个循环：但不知道当前 bvid，停在末尾"),
+            None => {
+                freeze_decoders_at_end();
+                let _ = window.upgrade_in_event_loop(|w| w.set_play_paused(true));
+            }
         }
     } else if pause_at_end {
         crate::mxprobe::log_public("[End] 播完暂停");
+        freeze_decoders_at_end();
         let _ = window.upgrade_in_event_loop(|w| {
             w.set_play_paused(true);
         });
@@ -1588,10 +1801,12 @@ fn on_playback_ended(window: slint::Weak<AppWindow>) {
 
         let candidate_bvid = {
             let mut list = CURRENT_RELATED.lock().ok().map(|g| g.clone()).unwrap_or_default();
-            // 如果相关推荐列表还没准备好，最多等待 1.5 秒
             if list.is_empty() {
                 for _ in 0..5 {
                     std::thread::sleep(std::time::Duration::from_millis(300));
+                    if PLAY_SESSION.load(Ordering::SeqCst) != end_session {
+                        return;
+                    }
                     list = CURRENT_RELATED.lock().ok().map(|g| g.clone()).unwrap_or_default();
                     if !list.is_empty() {
                         break;
@@ -1600,55 +1815,51 @@ fn on_playback_ended(window: slint::Weak<AppWindow>) {
             }
             let history = PLAYED_HISTORY.lock().ok().map(|g| g.clone()).unwrap_or_default();
 
-            // 优先找：非当前视频，且不在已播历史里的第一个
             let unplayed = list.iter().find(|r| {
                 Some(&r.bvid) != cur_bvid.as_ref() && !r.bvid.is_empty() && !history.contains(&r.bvid)
             });
 
             if let Some(r) = unplayed {
                 Some(r.bvid.clone())
-            } else if loop_list || auto_next {
-                // 如果全都播过了，或者开启了列表循环：找非当前视频的第一个
+            } else {
                 list.iter()
                     .find(|r| Some(&r.bvid) != cur_bvid.as_ref() && !r.bvid.is_empty())
                     .map(|r| r.bvid.clone())
-            } else {
-                None
             }
         };
 
         match candidate_bvid {
             Some(next_bvid) => {
-                crate::mxprobe::log_public(&format!("[End] {kind} -> {next_bvid}"));
-                if let Ok(mut h) = PLAYED_HISTORY.lock() {
-                    if h.len() > 50 {
-                        h.remove(0);
-                    }
-                    h.push(next_bvid.clone());
+                if PLAY_SESSION.load(Ordering::SeqCst) != end_session {
+                    return;
                 }
+                crate::mxprobe::log_public(&format!("[End] {kind} -> {next_bvid}"));
+                // 相关推荐页面上也要同步当前高亮，play() 会切详情与播放
                 play(window, next_bvid, true);
             }
             None => {
                 crate::mxprobe::log_public(&format!("[End] {kind}：相关推荐为空，停在末尾"));
+                freeze_decoders_at_end();
+                let _ = window.upgrade_in_event_loop(|w| w.set_play_paused(true));
             }
         }
     } else {
         crate::mxprobe::log_public("[End] 未选中任何续播方式，停在末尾");
+        freeze_decoders_at_end();
+        let _ = window.upgrade_in_event_loop(|w| w.set_play_paused(true));
     }
 }
 
 /// 播放进度搬运线程：解码器 PTS → Slint 的 progress / 时间文案。
+/// 同时负责：
+///   - 监听 ended 标志或进度接近片尾（且在缓冲已播空时）触发一次结束动作；
+///   - 若回前台重建了解码器（CURRENT 句柄被替换），继续跟随新句柄而不退出（旧版遇 None 直接 return，导致回前台后再播完也不连播！）。
 fn spawn_progress_poller(window: slint::Weak<AppWindow>, session: u64, duration_us: i64) {
     if duration_us <= 0 {
         return;
     }
     let total_secs = duration_us / 1_000_000;
 
-    // 总时长立刻上屏。
-    //
-    // 之前是等第一帧 PTS 出来才设，结果解码前的几帧里 UI 一直显示
-    // "00:00 / 00:00"，看起来像是没读到时长。总时长本来就已知，
-    // 没必要等。
     {
         let w0 = window.clone();
         let total_text = fmt_time(total_secs);
@@ -1660,83 +1871,123 @@ fn spawn_progress_poller(window: slint::Weak<AppWindow>, session: u64, duration_
     std::thread::spawn(move || {
         let mut handled_end = false;
         let mut poller_notified_ready = false;
+        let mut prev_raw_pts: i64 = -1;
+        let mut last_seek_gen = 0u64;
+        let mut seek_hold_until: Option<std::time::Instant> = None;
         loop {
             if PLAY_SESSION.load(Ordering::SeqCst) != session {
                 return;
             }
 
-            let (pts, ended) = {
-                match CURRENT.lock() {
-                    Ok(cur) => match cur.as_ref() {
-                        Some(d) => (d.controls.last_pts_us(), d.controls.has_ended()),
-                        None => return,
-                    },
-                    Err(_) => return,
-                }
+            // 后台时不推送进度条（UI 也不可见），但仍保留连播结束判定
+            let snap = match CURRENT.lock() {
+                Ok(cur) => cur.as_ref().map(|d| {
+                    (
+                        d.controls.last_pts_us(),
+                        d.controls.has_ended(),
+                        d.controls.seek_serial.load(Ordering::Relaxed),
+                        d.controls.is_paused(),
+                    )
+                }),
+                Err(_) => None,
+            };
+            let Some((pts, ended, seek_gen, v_paused)) = snap else {
+                std::thread::sleep(std::time::Duration::from_millis(250));
+                continue;
             };
 
-            let is_at_end = duration_us > 0 && pts >= duration_us.saturating_sub(600_000);
-            // 防误触保护：当收到 ended 时，必须确认当前进度真正接近片尾（距末尾 2s 内或播完 85% 以上，或未知时长），
-            // 绝不允许中途网络波动导致的异常假 EOS 误判为播放结束触发切片
-            let valid_end = is_at_end
-                || (ended
-                    && (duration_us <= 0
-                        || pts >= duration_us.saturating_sub(2_000_000)
-                        || (duration_us > 0 && pts >= duration_us * 85 / 100)));
+            // seek 后给解码器 600ms 落点稳定时间，期间不拿过渡帧覆盖用户刚拖到的位置
+            if seek_gen != last_seek_gen {
+                last_seek_gen = seek_gen;
+                seek_hold_until = Some(std::time::Instant::now() + std::time::Duration::from_millis(600));
+                handled_end = false;
+            }
 
-            // ---- 播放结束：执行用户设置的动作 ----
-            //
-            // 只在第一次进入时处理（handled_end 保证），否则 250ms 一次
-            // 的轮询会把"自动连播"触发无数次。
-            if valid_end && !handled_end {
+            let is_paused = AUDIO_CLOCK
+                .lock()
+                .ok()
+                .and_then(|g| g.clone())
+                .map(|c| !c.is_dead() && c.is_paused())
+                .unwrap_or(v_paused);
+
+            let audio_clock_pos = AUDIO_CLOCK
+                .lock()
+                .ok()
+                .and_then(|g| g.clone())
+                .filter(|c| !c.is_dead())
+                .map(|c| c.position_us())
+                .unwrap_or(-1);
+
+            // 优先用音频主时钟位置汇报进度（音频连续、无跳帧抖动，拖动进度条也更平滑）
+            let effective_pts = if !is_paused && audio_clock_pos > 0 {
+                // 音画同步时两者接近；若偏差很小以音频位置为准，否则以视频 pts 为准
+                if (audio_clock_pos - pts).abs() < 2_000_000 {
+                    audio_clock_pos
+                } else {
+                    pts.max(0)
+                }
+            } else {
+                pts.max(0)
+            };
+
+            // 结束判定：
+            // 1. ended 由解码器在收到真正 BUFFER_FLAG_END_OF_STREAM（只有文件已下完才会发）时置位；
+            // 2. 兼容兜底：pts 已到总时长的最后 600ms 内 **且** 视频已 paused 或 ended。
+            let valid_end = !handled_end
+                && (ended
+                    || (effective_pts >= duration_us.saturating_sub(600_000)
+                        && (v_paused || ended)));
+
+            if valid_end {
                 handled_end = true;
                 crate::mxprobe::log_public(&format!(
                     "[End] 触发播放结束处理 (ended={ended}, pts={}ms, dur={}ms)",
-                    pts / 1000,
+                    effective_pts / 1000,
                     duration_us / 1000
                 ));
                 let w_end = window.clone();
                 std::thread::spawn(move || {
-                    on_playback_ended(w_end);
-                });
-            } else if ended && !handled_end {
-                crate::mxprobe::log_public(&format!(
-                    "[Player] 异常提前收到 EOS (pts={}ms, dur={}ms)，忽略假结束",
-                    pts / 1000,
-                    duration_us / 1000
-                ));
-            }
-
-            // 注意：pts == 0 是**合法值**（首帧就从 0 开始），
-            // 只有负数才是"还没有数据"，那才跳过。
-            if pts < 0 {
-                std::thread::sleep(std::time::Duration::from_millis(250));
-                continue;
-            }
-
-            // 【UI 封面淡出兜底保障】
-            // 只要已经产生非负有效 PTS（解码器正在出帧），若 UI 侧封面还没淡出，主动补位触发
-            if !poller_notified_ready {
-                poller_notified_ready = true;
-                let w_ready = window.clone();
-                let _ = w_ready.upgrade_in_event_loop(|ui| {
-                    let mut d = ui.get_current_detail();
-                    if !d.is_ready {
-                        d.is_ready = true;
-                        ui.set_current_detail(d);
-                    }
-                    ui.set_playback_started(true);
+                    on_playback_ended(w_end, session);
                 });
             }
 
-            let frac = (pts as f64 / duration_us as f64).clamp(0.0, 1.0) as f32;
-            let cur_secs = (pts / 1_000_000).max(0);
-            let _ = window.upgrade_in_event_loop(move |ui| {
-                ui.set_play_progress(frac);
-                ui.set_play_time_current(fmt_time(cur_secs).into());
-            });
+            let holding_seek = seek_hold_until
+                .map(|t| std::time::Instant::now() < t)
+                .unwrap_or(false);
 
-            std::thread::sleep(std::time::Duration::from_millis(250));
+            if !holding_seek {
+                let show_pts = if effective_pts >= 0 { effective_pts } else { pts };
+                LAST_KNOWN_VIDEO_PTS_US.store(show_pts.max(0), Ordering::Relaxed);
+
+                if !poller_notified_ready
+                    && !is_paused
+                    && pts >= 0
+                    && prev_raw_pts >= 0
+                    && pts > prev_raw_pts
+                    && seek_gen == 0
+                {
+                    poller_notified_ready = true;
+                    let w_ready = window.clone();
+                    let _ = w_ready.upgrade_in_event_loop(|ui| {
+                        if !ui.get_current_detail().is_ready {
+                            let mut d = ui.get_current_detail();
+                            d.is_ready = true;
+                            ui.set_current_detail(d);
+                        }
+                        ui.set_playback_started(true);
+                    });
+                }
+                prev_raw_pts = pts;
+
+                let frac = (show_pts as f64 / duration_us as f64).clamp(0.0, 1.0) as f32;
+                let cur_secs = (show_pts.max(0) / 1_000_000);
+                let _ = window.upgrade_in_event_loop(move |ui| {
+                    ui.set_play_progress(frac);
+                    ui.set_play_time_current(fmt_time(cur_secs).into());
+                });
+            }
+
+            std::thread::sleep(std::time::Duration::from_millis(200));
         }
     });
 }
@@ -1794,15 +2045,31 @@ pub fn toggle_fav(window: slint::Weak<AppWindow>) {
 ///
 /// 登录头像用：那个线程只下一张图，为它传一个 runtime 进来太啰嗦。
 pub fn fetch_rgba_blocking(url: &str) -> Option<(u32, u32, Vec<u8>)> {
+    fetch_rgba_square(url)
+}
+
+fn fetch_rgba_rect(url: &str) -> Option<(u32, u32, Vec<u8>)> {
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .ok()?;
-    rt.block_on(download_raw_image(url))
+    rt.block_on(download_raw_image(url, false))
 }
 
-async fn download_raw_image(url: &str) -> Option<(u32, u32, Vec<u8>)> {
-    let target = crate::cover::thumbnail_url(url);
+fn fetch_rgba_square(url: &str) -> Option<(u32, u32, Vec<u8>)> {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .ok()?;
+    rt.block_on(download_raw_image(url, true))
+}
+
+async fn download_raw_image(url: &str, square: bool) -> Option<(u32, u32, Vec<u8>)> {
+    let target = if square {
+        crate::cover::avatar_thumbnail_url(url)
+    } else {
+        crate::cover::thumbnail_url(url)
+    };
     if target.is_empty() {
         return None;
     }
@@ -1820,6 +2087,9 @@ async fn download_raw_image(url: &str) -> Option<(u32, u32, Vec<u8>)> {
         .await
         .ok()?;
 
+    if !resp.status().is_success() {
+        return None;
+    }
     let bytes = resp.bytes().await.ok()?;
     let decoded = image::load_from_memory(&bytes).ok()?;
     let rgba = decoded.to_rgba8();
@@ -1827,15 +2097,12 @@ async fn download_raw_image(url: &str) -> Option<(u32, u32, Vec<u8>)> {
     Some((w, h, rgba.into_raw()))
 }
 
-fn wait_surface() -> Option<*mut std::ffi::c_void> {
+fn wait_surface() -> Option<crate::video_decoder::NativeWindowRef> {
     for i in 0..50 {
         if let Some(s) = crate::video_surface::acquire_native_window() {
             return Some(s);
         }
 
-        // 到第 5 次（约 0.75 秒）还是拿不到，说明 Surface 已经被系统销毁
-        // 而 setVisibility 不会重建它 —— 必须强制重新 attach 走一遍
-        // surfaceCreated 回调。这是"第二次进详情页黑屏"的修法。
         if i == 5 {
             crate::mxprobe::log_public("[Surface] 未就绪，强制重新 attach");
             crate::video_surface::force_reattach_surface();
@@ -1848,47 +2115,46 @@ fn wait_surface() -> Option<*mut std::ffi::c_void> {
 }
 
 fn stop_current() {
+    BG_RESUME_GEN.fetch_add(1, Ordering::SeqCst);
+    // 1. 立即取消所有正在跑的后台下载任务（防止退出详情页后旧下载继续吃流量/写缓存）
+    if let Ok(mut g) = DOWNLOAD_CANCELS.lock() {
+        for c in g.drain(..) {
+            c.store(true, Ordering::SeqCst);
+        }
+    }
+
+    // 2. 停视频解码（内部会置 read_stop 并唤醒 readAt，异步 join 不阻塞调用线程）
     if let Ok(mut cur) = CURRENT.lock() {
         if let Some(mut d) = cur.take() {
             d.stop();
         }
     }
-    // 音频同步停止，否则返回后声音还在响
-    if let Ok(mut cur) = AUDIO_DECODER.lock() {
-        if let Some(mut d) = cur.take() {
-            d.stop();
-        }
-    }
+
+    // 3. 先杀音频时钟，让视频侧退回内部时钟；再停音频解码与 AAudio 输出流
     if let Ok(mut g) = AUDIO_CLOCK.lock() {
-        // 先 kill 再摘掉。
-        //
-        // 只置 None 是不够的：视频解码器启动时拷贝过一份 Arc，
-        // 那份拷贝不受这里影响，会继续读到冻结的时间。
-        // kill() 之后 position_us() 返回 -1，视频侧就退回内部时钟了。
         if let Some(clk) = g.as_ref() {
             clk.kill();
         }
         *g = None;
     }
+    if let Ok(mut cur) = AUDIO_DECODER.lock() {
+        if let Some(mut d) = cur.take() {
+            d.stop();
+        }
+    }
+
+    // 4. 取消并清理视频缓冲引用
     if let Ok(mut g) = CURRENT_BUFFER.lock() {
         if let Some(buf) = g.take() {
             buf.cancel();
         }
     }
+
+    PENDING_STREAM.lock().ok().map(|mut p| p.take());
 }
 
 // ==============================================================================
 // 播放交互：进度 / 亮度 / 音量 / 播放暂停
-//
-// 参数统一是 0.0~1.0 的归一化值，由 UI 手势层算好后回调进来。
-//
-// 当前实现状态（诚实标注，避免下一个人误以为全通）：
-//   · set_brightness / set_volume —— 已完整落地，走系统服务。
-//   · seek_to / toggle_play       —— 只记录并打日志，尚未驱动解码器。
-//     原因：解码循环目前是一次性顺序消费 extractor，没有暂停/跳转状态机。
-//     要做真的 seek，需要在 video_decoder 里引入
-//     「pause 标志 + AMediaExtractor_seekTo + 丢弃到目标 PTS」三件事，
-//     那是独立的一块工作，不放在这次改动里冒充完成。
 // ==============================================================================
 
 /// 把归一化亮度写到**系统**亮度设置。
@@ -2133,13 +2399,29 @@ pub fn seek_to(frac: f32) {
         crate::mxprobe::log_public("[Seek] 总时长未知，忽略本次跳转");
         return;
     }
-    let target_us = (dur as f64 * frac.clamp(0.0, 1.0) as f64) as i64;
+    let clamped = frac.clamp(0.0, 1.0);
+    let mut target_us = (dur as f64 * clamped as f64) as i64;
+    // 拖到 100% 时留 0.5 秒余量，避免跳进 EOS 边缘导致立即又触发连播
+    if target_us >= dur {
+        target_us = (dur - 500_000).max(0);
+    }
     crate::mxprobe::log_public(&format!(
         "[Seek] 请求 {:.1}% -> {}us",
-        frac * 100.0,
+        clamped * 100.0,
         target_us
     ));
     seek_all(target_us);
+
+    // 立即回写 UI 进度条，避免 250ms 轮询滞后导致回跳
+    let frac_out = (target_us as f64 / dur as f64).clamp(0.0, 1.0) as f32;
+    let cur_secs = target_us / 1_000_000;
+    LAST_KNOWN_VIDEO_PTS_US.store(target_us, Ordering::Relaxed);
+    if let Some(w) = crate::login::global_window() {
+        let _ = w.upgrade_in_event_loop(move |ui| {
+            ui.set_play_progress(frac_out);
+            ui.set_play_time_current(fmt_time(cur_secs).into());
+        });
+    }
 }
 
 /// 把同一个目标 PTS 交给音视频两条解码线程。
@@ -2214,12 +2496,20 @@ pub fn seek_by(secs: f32) {
         return;
     }
 
-    let cur_pts = CURRENT
+    let audio_pos = AUDIO_CLOCK
+        .lock()
+        .ok()
+        .and_then(|g| g.clone())
+        .filter(|c| !c.is_dead() && !c.is_paused())
+        .map(|c| c.position_us())
+        .unwrap_or(-1);
+    let video_pts = CURRENT
         .lock()
         .ok()
         .and_then(|c| c.as_ref().map(|d| d.controls.last_pts_us()))
         .unwrap_or(0)
         .max(0);
+    let cur_pts = if audio_pos >= 0 { audio_pos } else { video_pts };
 
     let target = (cur_pts as f64 + (secs as f64 * 1_000_000.0))
         .clamp(0.0, dur as f64) as i64;
@@ -2252,7 +2542,6 @@ pub fn set_quality(window: slint::Weak<AppWindow>, index: i32) {
     DESIRED_QN.store(qid, Ordering::SeqCst);
     QUALITY_LIST_INDEX.store(index.max(0) as u64, Ordering::SeqCst);
 
-    // 持久化。重启后 start_from_playinfo 会读回下标并还原菜单选中态。
     crate::settings::set_u64("quality_qn", qid);
     crate::settings::set_u64("quality_index", index.max(0) as u64);
 
@@ -2274,48 +2563,38 @@ pub fn set_quality(window: slint::Weak<AppWindow>, index: i32) {
         return;
     }
 
-    // 记住当前进度，重新起播后跳回去
-    let resume_frac = {
-        let dur = DURATION_US.load(Ordering::SeqCst);
-        let pts = CURRENT
-            .lock()
-            .ok()
-            .and_then(|c| c.as_ref().map(|d| d.controls.last_pts_us()))
-            .unwrap_or(0)
-            .max(0);
-        if dur > 0 {
-            (pts as f32 / dur as f32).clamp(0.0, 1.0)
-        } else {
-            0.0
-        }
-    };
+    // 记录当前播放位置与暂停状态，切换后准确跳回原处
+    let resume_us = CURRENT
+        .lock()
+        .ok()
+        .and_then(|c| c.as_ref().map(|d| d.controls.last_pts_us()))
+        .unwrap_or(0)
+        .max(0);
+    let was_paused = AUDIO_CLOCK
+        .lock()
+        .ok()
+        .and_then(|g| g.clone())
+        .map(|c| !c.is_dead() && c.is_paused())
+        .unwrap_or(false);
 
-    let auto = window
+    // 切清晰度后是否自动起播：原先正在播（非 awaiting_play）或用户已点过播放键则自动起播；
+    // 若用户关了自动播放且当前还停在封面待播态（awaiting_play），切完清晰度继续保持封面待播。
+    let cur_auto_playing = window
         .upgrade()
-        .map(|w| w.get_auto_play())
+        .map(|w| !w.get_awaiting_play() && (w.get_playback_started() || !w.get_play_paused()))
         .unwrap_or(true);
+    let wants_play = USER_WANTS_PLAY.swap(false, Ordering::SeqCst);
+    let after_quality_autoplay = cur_auto_playing || wants_play;
 
     let my_session = PLAY_SESSION.fetch_add(1, Ordering::SeqCst) + 1;
 
-    // ★ 这里**不**走 play()。
-    //
-    // play() 是"从零打开一个视频"的完整流程：重置详情为"正在获取视频数据…"、
-    // 清空评论、重拉详情、重拉评论、重拉相关推荐。切个清晰度触发这一整套
-    // 完全没必要 —— 用户只是想把 720P 换成 1080P，不需要标题闪一下空白、
-    // 评论区从头加载。
-    //
-    // 真正要做的只有三件事：停旧解码器、重新请求 playurl、用新地址起播。
-    // 详情/评论/相关推荐全都保持原样。
-    //
-    // 注意依然要在后台线程：stop_current 要 join 解码线程，
-    // playurl 是网络请求，都会阻塞 UI。
     std::thread::spawn(move || {
         stop_current();
 
         let client = match crate::client() {
             Some(c) => c,
             None => {
-                report_fail(&window, "初始化网络失败".into());
+                report_fail_for(&window, my_session, "初始化网络失败".into());
                 return;
             }
         };
@@ -2326,15 +2605,16 @@ pub fn set_quality(window: slint::Weak<AppWindow>, index: i32) {
         {
             Ok(rt) => rt,
             Err(e) => {
-                report_fail(&window, format!("初始化运行时失败: {e}"));
+                report_fail_for(&window, my_session, format!("初始化运行时失败: {e}"));
                 return;
             }
         };
 
-        let info = match rt.block_on(client.play_url(&bvid, cid)) {
+        let qn_param = if qid > 0 { qid } else { 80 };
+        let info = match rt.block_on(client.play_url_with_qn(&bvid, cid, qn_param)) {
             Ok(v) => v,
             Err(e) => {
-                report_fail(&window, format!("获取播放地址失败: {e}"));
+                report_fail_for(&window, my_session, format!("获取播放地址失败: {e}"));
                 return;
             }
         };
@@ -2344,26 +2624,89 @@ pub fn set_quality(window: slint::Weak<AppWindow>, index: i32) {
             return;
         }
 
-        // 切档位不重拉详情，所以要把 is_ready 清掉让封面重新垫上，
-        // 否则新流起播前会看到上一档的最后一帧停在那里。
+        // 只切流，不改封面/标题/评论；is_ready 清掉让封面短暂垫底，首帧出来即恢复
         let w_reset = window.clone();
         let _ = w_reset.upgrade_in_event_loop(|w| {
             let mut d = w.get_current_detail();
             d.is_ready = false;
             w.set_current_detail(d);
             w.set_playback_started(false);
+            w.set_play_paused(was_paused);
         });
 
-        start_from_playinfo(window.clone(), my_session, bvid, client, info, auto);
+        start_from_playinfo(window.clone(), my_session, bvid, client, info, after_quality_autoplay);
 
-        // 恢复进度
-        if resume_frac > 0.01 {
-            std::thread::sleep(std::time::Duration::from_secs(3));
-            seek_to(resume_frac);
-            crate::mxprobe::log_public(&format!(
-                "[Quality] 恢复到 {:.1}%",
-                resume_frac * 100.0
-            ));
+        // 起播后恢复进度（如果原先是手动暂停，切完清晰度也保持暂停）
+        if !after_quality_autoplay {
+            // 停在封面待播态：start_from_playinfo 已经填好 PENDING_STREAM，无需 seek
+        } else if resume_us > 500_000 {
+            restore_after_quality_change(window.clone(), my_session, resume_us, was_paused);
+        } else if was_paused {
+            if let Some(clk) = AUDIO_CLOCK.lock().ok().and_then(|g| g.clone()) {
+                clk.set_paused(true);
+            }
+            if let Ok(cur) = CURRENT.lock() {
+                if let Some(d) = cur.as_ref() {
+                    d.controls.set_paused(true);
+                }
+            }
+        }
+    });
+}
+
+/// 切清晰度后在新解码器起来后立即发 seek（写入 Controls 队列即可，解码循环第一轮就会消费，
+/// 无需像旧代码那样死等 3 秒，也不用 sleep 导致 seek 打到不存在的旧实例上）。
+fn restore_after_quality_change(window: slint::Weak<AppWindow>, session: u64, resume_us: i64, keep_paused: bool) {
+    std::thread::spawn(move || {
+        for _ in 0..40 {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            if PLAY_SESSION.load(Ordering::SeqCst) != session {
+                return;
+            }
+            let has_v = CURRENT.lock().map(|c| c.is_some()).unwrap_or(false);
+            let has_a = AUDIO_DECODER.lock().map(|c| c.is_some()).unwrap_or(false);
+            if has_v {
+                if let Ok(cur) = CURRENT.lock() {
+                    if let Some(d) = cur.as_ref() {
+                        d.controls.request_seek(resume_us);
+                        d.controls.set_paused(keep_paused);
+                    }
+                }
+                if let Ok(cur) = AUDIO_DECODER.lock() {
+                    if let Some(d) = cur.as_ref() {
+                        d.request_seek(resume_us);
+                    }
+                }
+                if let Some(clk) = AUDIO_CLOCK.lock().ok().and_then(|g| g.clone()) {
+                    clk.set_paused(keep_paused);
+                }
+                let _ = window.upgrade_in_event_loop(move |w| {
+                    w.set_play_paused(keep_paused);
+                });
+                crate::mxprobe::log_public(&format!(
+                    "[Quality] 已恢复到 {}ms（keep_paused={keep_paused}）",
+                    resume_us / 1000
+                ));
+                // 音频解码器可能比视频晚几百毫秒建立，若尚未就绪则再补一次音频 seek
+                if !has_a {
+                    for _ in 0..20 {
+                        std::thread::sleep(std::time::Duration::from_millis(100));
+                        if PLAY_SESSION.load(Ordering::SeqCst) != session {
+                            return;
+                        }
+                        if let Ok(cur) = AUDIO_DECODER.lock() {
+                            if let Some(d) = cur.as_ref() {
+                                d.request_seek(resume_us);
+                                if let Some(clk) = AUDIO_CLOCK.lock().ok().and_then(|g| g.clone()) {
+                                    clk.set_paused(keep_paused);
+                                }
+                                break;
+                            }
+                        }
+                    }
+                }
+                return;
+            }
         }
     });
 }
@@ -2371,55 +2714,67 @@ pub fn set_quality(window: slint::Weak<AppWindow>, index: i32) {
 /// 播放 / 暂停切换。
 ///
 /// 三种情形：
-///   1. 还没有解码器（自动播放关闭，界面停在封面）→ 真正起播
-///   2. 解码器在跑 → 暂停
-///   3. 解码器已暂停 → 继续
+///   1. 还没有解码器（自动播放关闭，界面停在封面）→ 真正起播（若 playurl 尚未返回则标记用户想起播）
+///   2. 已播到结尾（has_ended）→ 从头重播
+///   3. 正常播放 / 暂停中 → 同步翻转音视频暂停状态与 UI 图标
 pub fn toggle_play(window: slint::Weak<AppWindow>) {
     crate::mxprobe::log_public("[Play] 收到播放/暂停指令");
 
-    // 情形 1：还没有解码器 —— 说明是「自动播放关闭」状态，需要真正起播
-    let has_decoder = CURRENT
-        .lock()
-        .map(|c| c.is_some())
-        .unwrap_or(false);
+    let has_decoder = CURRENT.lock().map(|c| c.is_some()).unwrap_or(false);
 
     if !has_decoder {
-        start_pending(window);
+        let cur_bvid = current_bvid();
+        // 如果已播完导致 CURRENT 仍保留旧解码器？上面 has_decoder 已覆盖。
+        // 如果是播完暂停且解码器已移除，重播当前 bvid
+        if cur_bvid.is_empty() {
+            start_pending(window);
+        } else {
+            start_pending(window);
+        }
         return;
     }
 
-    // 情形 2/3：已有解码器，翻转暂停位
-    //
-    // 注意这里**不能**再判断 `!has_decoder` 就 return 后直接读 CURRENT ——
-    // 中间可能被 stop_play 清空。用 if let 拿一次快照即可。
-    let new_paused = {
-        match CURRENT.lock() {
-            Ok(cur) => match cur.as_ref() {
-                Some(dec) => {
-                    let p = !dec.controls.is_paused();
-                    dec.controls.set_paused(p);
-                    Some(p)
-                }
-                None => None,
-            },
-            Err(_) => None,
+    // 检查是否已播完（EOS）
+    let already_ended = CURRENT
+        .lock()
+        .ok()
+        .and_then(|c| c.as_ref().map(|d| d.controls.has_ended()))
+        .unwrap_or(false);
+
+    if already_ended {
+        let bvid = current_bvid();
+        if !bvid.is_empty() {
+            crate::mxprobe::log_public("[Play] 已播完，用户点击播放键触发重播");
+            play(window, bvid, true);
+            return;
         }
-    };
+    }
+
+    let clk_opt = AUDIO_CLOCK.lock().ok().and_then(|g| g.clone());
+    let cur_v_paused = CURRENT
+        .lock()
+        .ok()
+        .and_then(|c| c.as_ref().map(|d| d.controls.is_paused()))
+        .unwrap_or(false);
+    // 正常播放中时 cur_v_paused=false，点击目标应为暂停 true；
+    // 暂停中时 cur_v_paused=true，点击目标应为恢复 false。
+    let target_paused = !cur_v_paused;
+    if let Ok(cur) = CURRENT.lock() {
+        if let Some(dec) = cur.as_ref() {
+            dec.controls.set_paused(target_paused);
+        }
+    }
+    if let Some(ref c) = clk_opt {
+        c.set_paused(target_paused);
+    }
+    let new_paused = Some(target_paused);
 
     match new_paused {
         Some(p) => {
             crate::mxprobe::log_public(if p { "[Play] 已暂停" } else { "[Play] 继续播放" });
-            // 音频也要一起停：只停视频不停音频的话，
-            // 画面静止但声音继续走，音画立刻错位。
-            if let Ok(cur) = AUDIO_DECODER.lock() {
-                // AudioDecoder 本身没有 pause 接口，暂停由 AudioOutput 的
-                // clock.paused 控制（回调里填静音、不推进播放位置）。
-                let _ = &cur;
-            }
             if let Some(clk) = AUDIO_CLOCK.lock().ok().and_then(|g| g.clone()) {
                 clk.set_paused(p);
             }
-            // 同步到 UI，让播放键在三角/双竖线之间切换
             let w = window.clone();
             let _ = w.upgrade_in_event_loop(move |ui| {
                 ui.set_play_paused(p);
@@ -2430,19 +2785,11 @@ pub fn toggle_play(window: slint::Weak<AppWindow>) {
 }
 
 /// 听视频：关掉画面只放声音。
-///
-/// 实现就是隐藏视频层（alpha=0），**不**停解码器 —— 停了音频也会跟着停。
-/// 视频解码继续跑是有点浪费，但换来的是切回来时画面立刻有，
-/// 而不是重新等关键帧。这个取舍和"后台只放声音"那段代码一致。
-///
-/// 注意：不能用 INVISIBLE / 高度归零，那会销毁 Surface，
-/// 切回来再也 attach 不上（见 video_surface 里那段血的教训）。
 pub fn set_audio_only(on: bool) {
     crate::mxprobe::log_public(&format!("[AudioOnly] -> {on}"));
     if on {
         crate::video_surface::set_visible(false);
     } else {
-        // 只有当前确实在播时才恢复画面，否则会把详情页的封面垫底也盖掉
         let playing = CURRENT.lock().map(|c| c.is_some()).unwrap_or(false);
         if playing {
             crate::video_surface::set_visible(true);
@@ -2455,7 +2802,17 @@ fn start_pending(window: slint::Weak<AppWindow>) {
     let pending = PENDING_STREAM.lock().ok().and_then(|mut p| p.take());
 
     let Some(p) = pending else {
-        crate::mxprobe::log_public("[Play] 没有待播流（可能还在加载播放地址）");
+        // playurl 还在请求中：记住用户已经点了播放，playurl 一回来就立即起播
+        crate::mxprobe::log_public("[Play] 播放地址尚未就绪，标记用户想起播（待自动触发）");
+        USER_WANTS_PLAY.store(true, Ordering::SeqCst);
+        let w_ui = window.clone();
+        let _ = w_ui.upgrade_in_event_loop(move |w| {
+            let mut d = w.get_current_detail();
+            if d.load_error.is_empty() {
+                d.title = d.title.clone();
+            }
+            w.set_current_detail(d);
+        });
         return;
     };
 
@@ -2467,38 +2824,23 @@ fn start_pending(window: slint::Weak<AppWindow>) {
 
     crate::mxprobe::log_public(&format!("[Play] 用户手动起播 {}", p.bvid));
 
-    // 先让 UI 进入"加载中"，同时收起中央播放按钮
     let w_ui = window.clone();
     let _ = w_ui.upgrade_in_event_loop(move |w| {
         w.set_awaiting_play(false);
         w.set_playback_started(false);
+        w.set_play_paused(false);
         let mut d = w.get_current_detail();
         d.is_ready = false;
         d.load_error = "".into();
         w.set_current_detail(d);
     });
 
-    // ★ 整条起播链路必须放到后台线程。
-    //
-    // 这个函数是被 toggle_play 调用的，而 toggle_play 又是 Slint 的
-    // 点击回调 —— 也就是说它跑在 **UI 线程** 上。而 start_playback
-    // 内部全是阻塞调用：
-    //   · probe_content_length  → 网络请求（最多 15 秒超时）
-    //   · wait_surface()        → 循环 sleep，最多 7.5 秒
-    //   · rx_ready.recv_timeout → 最多 12 秒
-    //
-    // 在外面直接调它的后果就是症状里描述的那样：
-    //   「点播放后整个 App 卡住，详情页滑不动，后台一直在下载但不出画面」
-    // —— UI 线程被这些阻塞调用钉死，连滑动都渲染不了；
-    // 而下载线程是独立的，照样在跑，于是看到持续的 1~3MB/s 流量。
-    //
-    // 启动 play() 那条路径本来就在 `std::thread::spawn` 里（见 play），
-    // 只有这个"手动起播"入口漏了。现在补齐。
+    // 整条起播链路必须放到后台线程，避免阻塞 UI
     std::thread::spawn(move || {
         let client = match crate::client() {
             Some(c) => c,
             None => {
-                report_fail(&window, "初始化网络失败".into());
+                report_fail_for(&window, p.session, "初始化网络失败".into());
                 return;
             }
         };
@@ -2507,8 +2849,8 @@ fn start_pending(window: slint::Weak<AppWindow>) {
             window,
             p.session,
             p.bvid,
-            p.url,
-            p.audio_url,
+            p.urls,
+            p.audio_urls,
             client,
             p.duration_us,
         );

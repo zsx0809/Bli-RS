@@ -356,11 +356,17 @@ export component RecommendView inherits Rectangle {
             if root.rows.length > 0 && !root.loading_more && root.more_error != "" : Rectangle {
                 height: 48px;
                 Text {
-                    text: "加载失败，上滑重试";
+                    text: "加载失败，点击重试";
                     color: Theme.on_surface_variant;
                     font-size: 12px;
                     horizontal-alignment: center;
                     vertical-alignment: center;
+                }
+                TouchArea {
+                    clicked => {
+                        root.more_requested = false;
+                        root.load_more();
+                    }
                 }
             }
             if root.rows.length > 0 && !root.has_more && !root.loading_more : Rectangle {

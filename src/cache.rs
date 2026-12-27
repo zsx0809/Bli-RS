@@ -65,15 +65,17 @@ pub fn retain_only(keep_bvid: &str) {
         return;
     };
 
-    let keep_v = format!("v_{keep_bvid}.m4s");
-    let keep_a = format!("a_{keep_bvid}.m4s");
+    let keep_v_prefix = if keep_bvid.is_empty() { String::new() } else { format!("v_{keep_bvid}") };
+    let keep_a_prefix = if keep_bvid.is_empty() { String::new() } else { format!("a_{keep_bvid}") };
     let mut freed = 0u64;
     let mut removed = 0usize;
 
     for e in entries.flatten() {
         let name = e.file_name();
         let name = name.to_string_lossy();
-        if name == keep_v || name == keep_a {
+        if (!keep_v_prefix.is_empty() && name.starts_with(&keep_v_prefix))
+            || (!keep_a_prefix.is_empty() && name.starts_with(&keep_a_prefix))
+        {
             continue;
         }
         if !(name.starts_with('v') || name.starts_with('a')) {

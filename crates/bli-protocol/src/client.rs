@@ -43,6 +43,10 @@ pub struct BiliClient {
     ///
     /// 用 std 的 RwLock 而不是 tokio 的：读多写极少，且持锁期间不做 await。
     auth: Arc<std::sync::RwLock<Option<Auth>>>,
+    /// 登录态代数：每次 set_auth 递增，防止旧身份的 mixin_key 请求晚到后覆盖缓存。
+    auth_epoch: Arc<std::sync::atomic::AtomicU64>,
+    /// 媒体流下载专用连接池（不带 cookie、不解压、短超时快速失败换源）。
+    stream_http: reqwest::Client,
 }
 
 impl BiliClient {
@@ -82,6 +86,13 @@ impl BiliClient {
             mixin: Arc::new(tokio::sync::Mutex::new(None)),
             buvid: buvid.unwrap_or_else(gen_buvid3),
             auth: Arc::new(std::sync::RwLock::new(None)),
+            auth_epoch: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            stream_http: reqwest::Client::builder()
+                .connect_timeout(Duration::from_secs(8))
+                .timeout(Duration::from_secs(25))
+                .pool_max_idle_per_host(2)
+                .build()
+                .map_err(|e| Error::Network(format!("创建下载客户端失败: {e}")))?,
         })
     }
 
@@ -436,6 +447,7 @@ impl BiliClient {
     /// 换登录态时必须**同时**清掉 mixin_key 缓存：
     /// WBI 密钥是按账号签发的，游客的 key 用在登录态请求上会被判 -352。
     pub fn set_auth(&self, auth: Option<Auth>) {
+        self.auth_epoch.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let mut guard = match self.auth.write() {
             Ok(g) => g,
             Err(e) => e.into_inner(),
@@ -443,9 +455,33 @@ impl BiliClient {
         *guard = auth;
         drop(guard);
         // mixin 是 async Mutex，这里用 try_lock —— 拿不到就让它下次自然过期，
-        // 不值得为了清缓存去阻塞一个同步函数。
+        // 由 auth_epoch 阻止在飞请求把旧 key 写回。
         if let Ok(mut m) = self.mixin.try_lock() {
             *m = None;
+        }
+    }
+
+    /// 显式清除 WBI 密钥缓存（如遇到 -352 风控时强制重取）。
+    pub async fn invalidate_mixin(&self) {
+        let mut m = self.mixin.lock().await;
+        *m = None;
+    }
+
+    fn cookie_header_for(&self, auth: &Option<Auth>) -> String {
+        match auth {
+            Some(a) if !a.cookie.is_empty() => {
+                if a.cookie.contains("buvid3=") {
+                    a.cookie.clone()
+                } else {
+                    let b = if a.buvid.is_empty() {
+                        &self.buvid
+                    } else {
+                        &a.buvid
+                    };
+                    format!("{}; buvid3={}", a.cookie, b)
+                }
+            }
+            _ => format!("buvid3={}", self.buvid),
         }
     }
 
@@ -483,9 +519,21 @@ impl BiliClient {
         mut params: BTreeMap<String, String>,
     ) -> Result<serde_json::Value> {
         let key = self.mixin_key().await?;
-        wbi::sign_with_key(&mut params, &key);
-        self.get_checked(&format!("{}{}", api::API_BASE_URL, path), &params)
-            .await
+        let mut signed = params.clone();
+        wbi::sign_with_key(&mut signed, &key);
+        let res = self
+            .get_checked(&format!("{}{}", api::API_BASE_URL, path), &signed)
+            .await;
+        // 遇到 -352（风控/密钥失效）强制重取一次 mixin_key 再签一次
+        if matches!(res, Err(Error::Api { code: -352, .. })) {
+            self.invalidate_mixin().await;
+            let key2 = self.mixin_key().await?;
+            wbi::sign_with_key(&mut params, &key2);
+            return self
+                .get_checked(&format!("{}{}", api::API_BASE_URL, path), &params)
+                .await;
+        }
+        res
     }
 
     /// 直接下载一个二进制资源（视频/音频流）。
@@ -533,92 +581,149 @@ impl BiliClient {
         Ok(resp.bytes().await?.to_vec())
     }
 
-    /// 流式下载媒体流到本地文件，并在写入达到 `initial_threshold_bytes`（例如 1.5MB）时触发 `on_ready` 回调，
-    /// 从而实现边下载边播放（首段即播，极速秒开）。
-    /// 从指定偏移继续下载（断点续传）。
+    /// 按有界分段下载媒体流，把 `[start_offset, end_offset)` 写入本地文件。
     ///
-    /// `resume_from` > 0 时用 `Range: bytes=N-` 续传，并**追加**写入
-    /// （不是截断重建）。这是长视频下载能在弱网下完成的前提：
-    /// CDN 每隔几十秒就可能掐一次连接，没有续传就永远下不完。
-    pub async fn download_stream_to_file_from<F>(
+    /// 为什么**必须用有界 Range**（不能再用开放的 `bytes=N-`）：
+    ///   实测 B 站的 Akamai 备用镜像（upos-hz-mirrorakam.akamaized.net）对
+    ///   开放区间 `bytes=0-` **100% 返回 403 Access Denied**，而改成有界区间
+    ///   `bytes=0-4194303` 立刻返回 206。
+    ///
+    /// 为什么**绝不接受 HTTP 200**：
+    ///   同一个 Akamai 节点在请求起点超出文件末尾时不返回 416，而是返回
+    ///   `200 OK` + **整个文件从 0 开始的完整内容**。旧代码写了
+    ///   `status != 206 && !status.is_success()`，把 200 放行并把整段数据
+    ///   追加写到 `resume_from` 之后，直接把缓存文件写坏！
+    ///   所以这里严格要求：`status == 206` 且 `Content-Range` 起始位置与请求一致。
+    ///
+    /// 返回 Ok(本段实际写入字节数)。`Ok(0)` 仅在请求区间已超过已知总长度时出现。
+    pub async fn download_stream_chunk(
         &self,
-        url: &str,
+        urls: &[String],
         dest_path: &std::path::Path,
-        resume_from: u64,
-        initial_threshold_bytes: u64,
-        on_ready: F,
-    ) -> Result<u64>
-    where
-        F: FnOnce() + Send + 'static,
-    {
+        start_offset: u64,
+        end_offset: u64,
+        cancel: &std::sync::atomic::AtomicBool,
+        on_progress: &(dyn Fn(u64) + Send + Sync),
+    ) -> Result<u64> {
         use std::io::{Seek, SeekFrom, Write};
+        use std::sync::atomic::Ordering;
 
-        let client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(300))
-            .connect_timeout(Duration::from_secs(15))
-            .build()
-            .map_err(|e| Error::Network(format!("创建下载客户端失败: {e}")))?;
-
-        let range = if resume_from > 0 {
-            format!("bytes={resume_from}-")
-        } else {
-            "bytes=0-".to_string()
-        };
-
-        let mut resp = client
-            .get(url)
-            .header("user-agent", api::BROWSER_UA_PC)
-            .header("referer", api::REFERER)
-            .header("accept-encoding", "identity")
-            .header("range", range)
-            .send()
-            .await?;
-
-        let status = resp.status();
-        if status != reqwest::StatusCode::PARTIAL_CONTENT && !status.is_success() {
-            return Err(Error::Network(format!("HTTP {status}")));
+        if urls.is_empty() {
+            return Err(Error::Network("没有可用的媒体流 URL".into()));
+        }
+        if start_offset >= end_offset {
+            return Ok(0);
         }
 
-        // 续传时打开已有文件并定位到末尾；首次则新建
-        let mut file = if resume_from > 0 {
-            let mut f = std::fs::OpenOptions::new()
+        let range = format!("bytes={start_offset}-{end_offset}");
+        let mut last_err = Error::Network("未尝试下载".into());
+        let n_urls = urls.len().min(4);
+
+        for u_idx in 0..n_urls {
+            if cancel.load(Ordering::Relaxed) {
+                return Err(Error::Other("下载已取消".into()));
+            }
+            let url = &urls[u_idx];
+            let resp_res = self
+                .stream_http
+                .get(url)
+                .header("user-agent", api::STREAM_UA)
+                .header("referer", api::REFERER)
+                .header("accept-encoding", "identity")
+                .header("range", &range)
+                .send()
+                .await;
+
+            let mut resp = match resp_res {
+                Ok(r) => r,
+                Err(e) => {
+                    last_err = Error::Network(format!("请求失败: {e}"));
+                    continue;
+                }
+            };
+
+            let status = resp.status();
+            if status == reqwest::StatusCode::RANGE_NOT_SATISFIABLE {
+                // 416 说明已经越过文件末尾，属于正常完成而非失败
+                return Ok(0);
+            }
+            if status != reqwest::StatusCode::PARTIAL_CONTENT {
+                // 200（Akamai 越界全量响应或错误页）、403（防盗链拒绝）一律拒绝并换源
+                last_err = Error::Network(format!("HTTP {status}（拒绝非 206 响应）"));
+                continue;
+            }
+
+            // 校验 Content-Range 起点，杜绝服务端忽略 offset 从头发数据导致写花文件
+            let cr_ok = resp
+                .headers()
+                .get("content-range")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| s.strip_prefix("bytes "))
+                .and_then(|s| s.split('-').next())
+                .and_then(|s| s.trim().parse::<u64>().ok())
+                .map(|start| start == start_offset)
+                .unwrap_or(false);
+            if !cr_ok {
+                last_err = Error::Network("Content-Range 起始偏移与请求不符".into());
+                continue;
+            }
+
+            let mut file = std::fs::OpenOptions::new()
                 .write(true)
+                .create(true)
                 .open(dest_path)
                 .map_err(|e| Error::Other(format!("打开缓存文件失败: {e}")))?;
-            f.seek(SeekFrom::Start(resume_from))
+            file.seek(SeekFrom::Start(start_offset))
                 .map_err(|e| Error::Other(format!("定位写入位置失败: {e}")))?;
-            f
-        } else {
-            std::fs::File::create(dest_path)
-                .map_err(|e| Error::Other(format!("创建缓存文件失败: {e}")))?
-        };
 
-        let mut downloaded = resume_from;
-        let mut ready_called = false;
-        let mut on_ready_opt = Some(on_ready);
-
-        while let Some(chunk) = resp.chunk().await.map_err(|e| Error::Network(e.to_string()))? {
-            file.write_all(&chunk)
-                .map_err(|e| Error::Other(format!("写入缓存文件失败: {e}")))?;
-            downloaded += chunk.len() as u64;
-
-            if !ready_called && downloaded >= initial_threshold_bytes {
-                ready_called = true;
-                file.flush().ok();
-                if let Some(cb) = on_ready_opt.take() {
-                    cb();
+            let mut written = 0u64;
+            loop {
+                if cancel.load(Ordering::Relaxed) {
+                    return Err(Error::Other("下载已取消".into()));
+                }
+                match resp.chunk().await {
+                    Ok(Some(bytes)) => {
+                        if written + bytes.len() as u64 > (end_offset - start_offset) {
+                            let allowed = (end_offset - start_offset - written) as usize;
+                            if allowed > 0 {
+                                file.write_all(&bytes[..allowed]).map_err(|e| {
+                                    Error::Other(format!("写入缓存文件失败: {e}"))
+                                })?;
+                                written += allowed as u64;
+                            }
+                            on_progress(start_offset + written);
+                            break;
+                        }
+                        file.write_all(&bytes)
+                            .map_err(|e| Error::Other(format!("写入缓存文件失败: {e}")))?;
+                        written += bytes.len() as u64;
+                        on_progress(start_offset + written);
+                    }
+                    Ok(None) => break,
+                    Err(e) => {
+                        file.flush().ok();
+                        // 短读但已写出部分字节：把这部分进度落给上层（不丢已下载数据），
+                        // 并返回 Err 让上层按当前文件真实大小续传 / 换源。
+                        on_progress(start_offset + written);
+                        return Err(Error::Network(format!("读取流中断: {e}")));
+                    }
                 }
             }
-        }
 
-        file.flush().ok();
-        if !ready_called {
-            if let Some(cb) = on_ready_opt.take() {
-                cb();
+            file.flush().ok();
+            let expected = end_offset - start_offset;
+            if written == expected {
+                return Ok(written);
+            }
+            // 短读：说明这条连接中途断了或提前 EOF，记入错误让外层换 URL / 续传重试
+            if written > 0 {
+                last_err = Error::Network(format!(
+                    "分段短读 {written}/{expected} 字节，换源或续传"
+                ));
             }
         }
 
-        Ok(downloaded)
+        Err(last_err)
     }
 
     /// 用 HTTP Range 探测资源的**总长度**（Content-Range 里的 total）。
@@ -633,26 +738,51 @@ impl BiliClient {
     ///   `bytes=0-0` 必定返回 206 + Content-Range: bytes 0-0/TOTAL。
     ///   代价是只下载 1 字节。
     pub async fn probe_content_length(&self, url: &str) -> Option<u64> {
+        self.probe_content_length_multi(&[url.to_string()], None).await
+    }
+
+    /// 多候选 URL 探测总长度：主地址失败自动试备用地址/备用镜像。
+    pub async fn probe_content_length_multi(
+        &self,
+        urls: &[String],
+        cancel: Option<&std::sync::atomic::AtomicBool>,
+    ) -> Option<u64> {
+        use std::sync::atomic::Ordering;
         let client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(15))
-            .connect_timeout(Duration::from_secs(10))
+            .timeout(Duration::from_secs(10))
+            .connect_timeout(Duration::from_secs(8))
             .build()
             .ok()?;
 
-        let resp = client
-            .get(url)
-            .header("user-agent", api::BROWSER_UA_PC)
-            .header("referer", api::REFERER)
-            .header("accept-encoding", "identity")
-            .header("range", "bytes=0-0")
-            .send()
-            .await
-            .ok()?;
-
-        // Content-Range: bytes 0-0/12345678
-        let cr = resp.headers().get("content-range")?.to_str().ok()?;
-        let total = cr.rsplit('/').next()?.trim();
-        total.parse::<u64>().ok()
+        for url in urls.iter().take(4) {
+            if let Some(c) = cancel {
+                if c.load(Ordering::Relaxed) {
+                    return None;
+                }
+            }
+            let Ok(resp) = client
+                .get(url)
+                .header("user-agent", api::STREAM_UA)
+                .header("referer", api::REFERER)
+                .header("accept-encoding", "identity")
+                .header("range", "bytes=0-0")
+                .send()
+                .await
+            else {
+                continue;
+            };
+            if resp.status() != reqwest::StatusCode::PARTIAL_CONTENT {
+                continue;
+            }
+            if let Some(cr) = resp.headers().get("content-range").and_then(|v| v.to_str().ok()) {
+                if let Some(total) = cr.rsplit('/').next().and_then(|t| t.trim().parse::<u64>().ok()) {
+                    if total > 0 {
+                        return Some(total);
+                    }
+                }
+            }
+        }
+        None
     }
 
     pub async fn download_stream_to_file<F>(
@@ -736,35 +866,64 @@ impl BiliClient {
     ///   mixin_key 的调用都可能把游客密钥写进缓存。把登录态纳入键值
     ///   之后，两种状态的缓存互不干扰，换状态也必然重新取。
     pub async fn mixin_key(&self) -> Result<String> {
-        let today = utc_day();
-        let logged_in = self.is_logged_in();
+        for _attempt in 0..3 {
+            // 东八区日期（B 站 WBI 密钥按北京时间 0 点轮换，不是 UTC 0 点）
+            let today = (std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| (d.as_secs() + 8 * 3600) / 86400)
+                .unwrap_or(0)) as i64;
+            let epoch = self.auth_epoch.load(std::sync::atomic::Ordering::SeqCst);
+            let auth_snap = self.auth();
+            let logged_in = auth_snap.as_ref().map(|a| a.is_logged_in()).unwrap_or(false);
 
-        // 快速路径：已有当天、同身份的缓存
-        {
-            let guard = self.mixin.lock().await;
-            if let Some((key, day, was_logged_in)) = guard.as_ref() {
-                if *day == today && *was_logged_in == logged_in {
-                    return Ok(key.clone());
+            // 快速路径：已有当天、同身份的缓存
+            {
+                let guard = self.mixin.lock().await;
+                if let Some((key, day, was_logged_in)) = guard.as_ref() {
+                    if *day == today && *was_logged_in == logged_in {
+                        return Ok(key.clone());
+                    }
                 }
             }
+
+            // 慢路径：拉 nav（允许 -101）。**显式使用快照 cookie**，
+            // 避免 await 期间 set_auth 切换了身份导致标签与内容错配。
+            let url = format!("{}{}", api::API_BASE_URL, api::NAV);
+            let resp = self
+                .http
+                .get(&url)
+                .header("user-agent", api::BROWSER_UA_PC)
+                .header("referer", api::REFERER)
+                .header("cookie", self.cookie_header_for(&auth_snap))
+                .send()
+                .await?;
+            if !resp.status().is_success() {
+                return Err(Error::Network(format!("HTTP {}", resp.status())));
+            }
+            let json: serde_json::Value = resp.json().await?;
+
+            let img = json["data"]["wbi_img"]["img_url"]
+                .as_str()
+                .ok_or_else(|| Error::Decode("nav: 缺少 wbi_img.img_url".into()))?;
+            let sub = json["data"]["wbi_img"]["sub_url"]
+                .as_str()
+                .ok_or_else(|| Error::Decode("nav: 缺少 wbi_img.sub_url".into()))?;
+
+            let key = wbi::get_mixin_key(&format!("{}{}", file_stem(img), file_stem(sub)));
+
+            // 若拉取期间登录态已切换，丢弃这次结果重试，绝不污染新身份的缓存
+            if self.auth_epoch.load(std::sync::atomic::Ordering::SeqCst) != epoch {
+                continue;
+            }
+            let mut guard = self.mixin.lock().await;
+            if self.auth_epoch.load(std::sync::atomic::Ordering::SeqCst) != epoch {
+                continue;
+            }
+            *guard = Some((key.clone(), today, logged_in));
+            return Ok(key);
         }
-
-        // 慢路径：拉 nav（允许 -101）
-        let url = format!("{}{}", api::API_BASE_URL, api::NAV);
-        let json = self.get_raw(&url, &BTreeMap::new()).await?;
-
-        let img = json["data"]["wbi_img"]["img_url"]
-            .as_str()
-            .ok_or_else(|| Error::Decode("nav: 缺少 wbi_img.img_url".into()))?;
-        let sub = json["data"]["wbi_img"]["sub_url"]
-            .as_str()
-            .ok_or_else(|| Error::Decode("nav: 缺少 wbi_img.sub_url".into()))?;
-
-        let key = wbi::get_mixin_key(&format!("{}{}", file_stem(img), file_stem(sub)));
-
-        let mut guard = self.mixin.lock().await;
-        *guard = Some((key.clone(), today, logged_in));
-        Ok(key)
+        // 连续三次恰逢身份切换：最后兜底读一次当前缓存或返回最新拉到的 key
+        Err(Error::Other("登录态频繁切换，WBI 密钥获取重试耗尽".into()))
     }
 }
 

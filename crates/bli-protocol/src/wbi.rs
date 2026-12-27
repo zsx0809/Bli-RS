@@ -100,6 +100,10 @@ fn urlencode(s: &str) -> String {
     out
 }
 
+pub fn urlencode_pub(s: &str) -> String {
+    urlencode(s)
+}
+
 /// 用缓存（若当天有效）或新拉取的方式拿到 mixin_key。
 pub async fn mixin_key(client: &reqwest::Client, base: &str) -> Result<String, String> {
     // 1. 查缓存

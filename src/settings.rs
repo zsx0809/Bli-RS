@@ -30,7 +30,8 @@ fn load() -> HashMap<String, String> {
     if let Ok(text) = std::fs::read_to_string(file_path()) {
         for line in text.lines() {
             if let Some((k, v)) = line.split_once('=') {
-                map.insert(k.trim().to_string(), v.trim().to_string());
+                // 值**绝不 trim**：cookie 里的 SESSDATA 是 base64，尾部 '=' 被 trim 掉会导致凭据损坏！
+                map.insert(k.trim().to_string(), v.to_string());
             }
         }
     }
@@ -46,11 +47,29 @@ fn with_cache<T>(f: impl FnOnce(&mut HashMap<String, String>) -> T) -> T {
 }
 
 fn persist(map: &HashMap<String, String>) {
+    use std::io::Write;
     let mut out = String::new();
     for (k, v) in map {
+        if k.contains('\n') || k.contains('=') || v.contains('\n') {
+            continue;
+        }
         out.push_str(&format!("{k}={v}\n"));
     }
-    let _ = std::fs::write(file_path(), out);
+    // 原子写：先写同目录临时文件并 flush，再 rename 覆盖，杜绝中途杀进程把 settings.conf 写成半截
+    let target = file_path();
+    let tmp = target.with_extension("conf.tmp");
+    let write_ok = (|| -> std::io::Result<()> {
+        let mut f = std::fs::File::create(&tmp)?;
+        f.write_all(out.as_bytes())?;
+        f.sync_all().ok();
+        std::fs::rename(&tmp, &target)?;
+        Ok(())
+    })()
+    .is_ok();
+    if !write_ok {
+        let _ = std::fs::remove_file(&tmp);
+        crate::mxprobe::log_public("[Settings] 原子写 settings.conf 失败");
+    }
 }
 
 pub fn get_bool(key: &str, default: bool) -> bool {
