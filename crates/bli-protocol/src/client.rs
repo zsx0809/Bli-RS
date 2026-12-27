@@ -603,7 +603,7 @@ impl BiliClient {
         start_offset: u64,
         end_offset: u64,
         cancel: &std::sync::atomic::AtomicBool,
-        on_progress: &(dyn Fn(u64) + Send + Sync),
+        on_progress: &(dyn Fn(u64, u64) + Send + Sync),
     ) -> Result<u64> {
         use std::io::{Seek, SeekFrom, Write};
         use std::sync::atomic::Ordering;
@@ -691,20 +691,20 @@ impl BiliClient {
                                 })?;
                                 written += allowed as u64;
                             }
-                            on_progress(start_offset + written);
+                            on_progress(start_offset, start_offset + written);
                             break;
                         }
                         file.write_all(&bytes)
                             .map_err(|e| Error::Other(format!("写入缓存文件失败: {e}")))?;
                         written += bytes.len() as u64;
-                        on_progress(start_offset + written);
+                        on_progress(start_offset, start_offset + written);
                     }
                     Ok(None) => break,
                     Err(e) => {
                         file.flush().ok();
                         // 短读但已写出部分字节：把这部分进度落给上层（不丢已下载数据），
                         // 并返回 Err 让上层按当前文件真实大小续传 / 换源。
-                        on_progress(start_offset + written);
+                        on_progress(start_offset, start_offset + written);
                         return Err(Error::Network(format!("读取流中断: {e}")));
                     }
                 }

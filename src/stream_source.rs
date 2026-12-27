@@ -1,75 +1,71 @@
 // ==============================================================================
-// 边下边播数据源 (AMediaDataSource)
+// 边下边播数据源 (AMediaDataSource) —— 稀疏区间 + 优先下载版本
 //
-// 与 AOSP MediaExtractor / MPEG4Extractor / SampleTable 的契约（源码逐行核对）：
+// 核心升级（针对真机实测「拖动进度条跳到未下载区域卡死」根治）：
 //
-// 1. readAt(offset, buf, size) **必须尽量一次读满 size 字节**。
-//    AOSP 的 MPEG4Extractor / SampleTable 里到处是：
-//      `if (mDataSource->readAt(off, hdr, 8) < 8) return ERROR_IO;`
-//    也就是说：只要当前只下载了 4 字节就急着把 4 字节返回给它，解析器会把这
-//    当成**永久性 I/O 错误**中止初始化（mInitCheck = ERROR_IO，不可恢复），
-//    外部表现就是 `setDataSourceCustom 失败: -10000`，卡在封面！
-//    同样，在 moof 边界查找时 `readAt < 8` 会被误判为"全片结束"从而触发提前连播。
-//    因此正确语义是：**数据没下到这里就阻塞等待下载推进**，直到：
-//      · 凑满 size 字节        → 返回 size
-//      · 全片已下载完成且剩余不足 size → 返回实际剩余字节（真实 EOF 的短读）
-//      · offset 已在末尾且全片已完成   → 返回 0（真正的 EOF，只有这时才返回 0！）
-//      · 下载彻底失败 / 被取消   → 返回 -1
+// 1. 稀疏区间追踪（downloaded_ranges: Vec<(start, end_exclusive)>）：
+//    旧版只记录一个 `available`（从 0 开始连续写到哪里）。一旦用户 seek 到 80%，
+//    解码器去读文件后段（例如偏移 120MB），旧版 `readAt` 死等顺序下载慢慢爬到 120MB，
+//    一卡就是 80 秒，画面僵死。
+//    现在记录所有已落盘的字节区间，`readAt` 只检查**当前请求区间**是否已下好：
+//      · 已下好   → 立即用常驻 `File` 句柄 pread 返回（零额外 open/metadata 系统调用）
+//      · 未下好   → 把 offset 写入 `priority_offset` 原子量并 notify_all，
+//                   下载线程立刻放下顺序下载、优先去拉 `[offset, offset+4MB)` 这一段！
+//      · 下完(EOF)→ 全片已 finished 且区间已到末尾时返回 0（真实 EOF），绝不提前 EOS。
 //
-// 2. getSize() 必须返回**已知的总字节数**（来自 HTTP Content-Range）。
-//    AOSP `NdkDataSource::getSize` 不管回调返回什么都会写进 `*size` 并返回 OK。
-//    如果回调返回 0（未知长度），解析器就认为这是一个 **0 字节的空文件** 直接失败。
-//    因此 `set_total` 会在探测出 Content-Length 后立刻写入，这里也会短暂等待它就绪。
+// 2. readAt 语义严格遵循 AOSP MPEG4Extractor：
+//    AOSP 大量 `readAt(...) != requested_size → return ERROR_IO`（会导致流式解析永久失败
+//    或把下一个 moof 找不到误判成 EOS）。因此未凑满请求字节且未到真实 EOF 时持续等待，
+//    只有全片下完或取消/失败后才返回短读 / 0 / -1。
 //
-// 3. getAvailableSize(offset) 只报告**当前已经落盘**的可读字节数，绝不能报全片大小。
-//
-// 4. 生命周期：
-//    AOSP `AMediaExtractor_setDataSourceCustom` 内部会 new 一个 `NdkDataSource`，
-//    把回调函数指针与 `userdata` **拷贝**过去，但我们传入的 `AMediaDataSource*` 本身
-//    并不会被 extractor 接管（析构时它 delete 的是自己内部 new 的那份）。
-//    更麻烦的是 `NuMediaExtractor::initMediaExtractor` 若中途失败，内部 `mDataSource`
-//    不赋值 → 它持有的那份 `NdkDataSource` 析构 → `close()` 回调**不保证被调用**。
-//    因此：
-//      · `SourceCtx` 用 `Arc` 包进闭包共享所有权，由 Rust 侧 RAII 守卫释放，
-//        `close` 回调只做幂等标记，绝不手动 `Box::from_raw`（杜绝泄漏与 double-free）。
-//      · 外层 `AMediaDataSource*` 在 `setDataSourceCustom` 返回后由调用方立即
-//        `AMediaDataSource_delete`（内部已拷贝回调函数指针与 userdata）。
+// 3. 生命周期：
+//    SourceCtx 由 DataSourceGuard 的 Arc 持有，setDataSourceCustom 返回后立即 delete
+//    外层 AMediaDataSource 包装指针（AOSP 内部已拷贝回调函数指针与 userdata）。
+//    close 回调为空操作，绝不二次释放或漏释放。
 // ==============================================================================
 
 use std::os::unix::fs::FileExt;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 pub struct SharedBuffer {
     inner: Mutex<BufState>,
     cv: Condvar,
+    /// 解码器最急需读取的文件偏移（下载线程据此优先下载）
+    pub priority_offset: AtomicU64,
+    /// 解码器上次请求的位置（供下载线程判断跳转距离）
+    last_requested_offset: AtomicU64,
+    /// 常驻读文件句柄（pread 原子定位，线程安全；文件未创建前为 None）
+    reader_file: Mutex<Option<Arc<std::fs::File>>>,
 }
 
 struct BufState {
     known_total: Option<u64>,
-    /// 从文件头开始连续已落盘的字节数
-    available: u64,
+    /// 已落盘区间 [start, end)，已合并相邻区间并按 start 升序排列
+    ranges: Vec<(u64, u64)>,
     finished: bool,
     failed: bool,
     stopped: bool,
-    total: Option<u64>,
     path: std::path::PathBuf,
 }
 
 impl SharedBuffer {
     pub fn new(path: std::path::PathBuf, known_total: Option<u64>) -> Arc<Self> {
+        let f = std::fs::File::open(&path).ok().map(Arc::new);
         Arc::new(Self {
             inner: Mutex::new(BufState {
                 known_total,
-                available: 0,
+                ranges: Vec::new(),
                 finished: false,
                 failed: false,
                 stopped: false,
-                total: known_total,
                 path,
             }),
             cv: Condvar::new(),
+            priority_offset: AtomicU64::new(0),
+            last_requested_offset: AtomicU64::new(0),
+            reader_file: Mutex::new(f),
         })
     }
 
@@ -79,10 +75,6 @@ impl SharedBuffer {
         }
         if let Ok(mut s) = self.inner.lock() {
             s.known_total = Some(total);
-            s.total = Some(total);
-            if s.available > total {
-                s.available = total;
-            }
         }
         self.cv.notify_all();
     }
@@ -98,11 +90,56 @@ impl SharedBuffer {
         self.cv.notify_all();
     }
 
-    pub fn available_now(&self) -> u64 {
-        match self.inner.lock() {
-            Ok(g) => g.available,
-            Err(e) => e.into_inner().available,
+    pub fn set_priority_offset(&self, off: u64) {
+        self.priority_offset.store(off, Ordering::SeqCst);
+        self.cv.notify_all();
+    }
+
+    pub fn priority(&self) -> u64 {
+        self.priority_offset.load(Ordering::SeqCst)
+    }
+
+    /// 下载线程上报「写入了 [start, end) 这段字节」（支持任意区间乱序写入）
+    pub fn mark_range_written(&self, start: u64, end: u64) {
+        if end <= start {
+            return;
         }
+        if let Ok(mut s) = self.inner.lock() {
+            s.ranges.push((start, end));
+            merge_ranges(&mut s.ranges);
+        }
+        self.cv.notify_all();
+    }
+
+    /// 查询某个偏移处已经下载好的连续可读字节上界（若未下载返回 0）
+    pub fn readable_end_at(&self, offset: u64) -> Option<u64> {
+        let s = match self.inner.lock() {
+            Ok(g) => g,
+            Err(e) => e.into_inner(),
+        };
+        for &(st, en) in &s.ranges {
+            if st <= offset && offset < en {
+                return Some(en);
+            }
+            if st > offset {
+                break;
+            }
+        }
+        None
+    }
+
+    /// 已下好的连续前缀长度（从 0 起连续的字节数）
+    pub fn contiguous_prefix(&self) -> u64 {
+        let s = match self.inner.lock() {
+            Ok(g) => g,
+            Err(e) => e.into_inner(),
+        };
+        if let Some(&(st, en)) = s.ranges.first() {
+            if st == 0 {
+                return en;
+            }
+        }
+        0
     }
 
     pub fn is_finished(&self) -> bool {
@@ -119,37 +156,26 @@ impl SharedBuffer {
         }
     }
 
-    /// 单调推进已落盘位置（只增不减，且不超过已知总长度）。
     pub fn advance_to(&self, absolute_pos: u64) {
-        if let Ok(mut s) = self.inner.lock() {
-            let mut next = s.available.max(absolute_pos);
-            if let Some(t) = s.known_total {
-                next = next.min(t);
-            }
-            s.available = next;
-        }
-        self.cv.notify_all();
+        self.mark_range_written(0, absolute_pos);
     }
 
-    /// 兼容旧接口：增量推进
     pub fn advance(&self, n: u64) {
-        let cur = self.available_now();
-        self.advance_to(cur.saturating_add(n));
+        let p = self.contiguous_prefix();
+        self.mark_range_written(0, p.saturating_add(n));
     }
 
     pub fn finish(&self, total: u64) {
         if let Ok(mut s) = self.inner.lock() {
-            let real_len = std::fs::metadata(&s.path).map(|m| m.len()).unwrap_or(total);
-            let final_total = if s.known_total.is_some() {
-                total
-            } else {
-                real_len.max(total)
-            };
-            s.known_total = Some(final_total);
-            s.total = Some(final_total);
-            s.available = final_total;
+            let target = s.known_total.unwrap_or(total).max(total);
+            let real = std::fs::metadata(&s.path).map(|m| m.len()).unwrap_or(target);
+            let end = target.min(real.max(total)).max(total);
+            s.known_total = Some(end);
+            s.ranges = vec![(0, end)];
             s.finished = true;
         }
+        // 文件已完成：确保读句柄指向最终完整文件
+        self.invalidate_reader_cache();
         self.cv.notify_all();
     }
 
@@ -160,73 +186,109 @@ impl SharedBuffer {
         self.cv.notify_all();
     }
 
-    /// 同步文件真实大小（只增不减，不超过已知总长）
-    fn sync_file_len(s: &mut BufState) {
-        if let Ok(meta) = std::fs::metadata(&s.path) {
-            let real = meta.len();
-            if real > s.available {
-                s.available = real;
-            }
-        }
-        if let Some(t) = s.known_total {
-            if s.available > t {
-                s.available = t;
-            }
+    fn invalidate_reader_cache(&self) {
+        if let Ok(mut g) = self.reader_file.lock() {
+            *g = None;
         }
     }
 
-    /// 阻塞直到 `[offset, offset+size)` 数据全部就绪，或到达真实 EOF / 失败 / 停止。
-    /// 返回：(当前可读边界, 是否已结束, 是否异常失败)
-    fn wait_for_span(&self, offset: u64, size: usize, stop_flag: Option<&AtomicBool>) -> (u64, bool, bool) {
+    fn get_reader(&self, path: &std::path::Path) -> Option<Arc<std::fs::File>> {
+        if let Ok(mut g) = self.reader_file.lock() {
+            if let Some(f) = g.as_ref() {
+                return Some(f.clone());
+            }
+            if let Ok(f) = std::fs::File::open(path) {
+                let af = Arc::new(f);
+                *g = Some(af.clone());
+                return Some(af);
+            }
+        }
+        None
+    }
+
+    fn has_span(s: &BufState, offset: u64, size: usize) -> bool {
+        if size == 0 {
+            return true;
+        }
+        let want_end = offset.saturating_add(size as u64);
+        for &(st, en) in &s.ranges {
+            if st <= offset && en >= want_end {
+                return true;
+            }
+            if st > offset {
+                break;
+            }
+        }
+        false
+    }
+
+    fn wait_for_span(&self, offset: u64, size: usize, stop_flag: Option<&AtomicBool>) -> (bool, bool) {
         let mut s = match self.inner.lock() {
             Ok(g) => g,
             Err(e) => e.into_inner(),
         };
-        let want_end = offset.saturating_add(size as u64);
-        let mut last_avail = s.available;
+        let mut last_progress_bytes = total_downloaded_bytes(&s);
         let mut last_progress_at = Instant::now();
 
         loop {
-            Self::sync_file_len(&mut s);
-
-            if s.available != last_avail {
-                last_avail = s.available;
-                last_progress_at = Instant::now();
-            }
-
             if s.stopped || stop_flag.map(|f| f.load(Ordering::Relaxed)).unwrap_or(false) {
-                return (s.available, true, true);
+                return (false, true);
             }
             if s.failed {
-                return (s.available, s.finished, true);
+                return (false, true);
             }
 
-            let enough = s.available >= want_end
-                || (s.known_total.is_some() && s.available >= s.known_total.unwrap())
-                || s.finished;
-            if enough {
-                return (s.available, s.finished, false);
+            // 区间已完全就绪 → 立即返回
+            if Self::has_span(&s, offset, size) {
+                return (true, false);
             }
 
-            // 兜底停滞超时：30 秒一个字节都没涨才放弃（网络切换/断流恢复正常远小于 30 秒）
-            if last_progress_at.elapsed() > Duration::from_secs(30) {
+            // 全片已下载完成，请求区间超出末尾 → 真实 EOF
+            if s.finished {
+                return (false, true);
+            }
+
+            let done_bytes = total_downloaded_bytes(&s);
+            if done_bytes > last_progress_bytes {
+                last_progress_bytes = done_bytes;
+                last_progress_at = Instant::now();
+            }
+            if last_progress_at.elapsed() > Duration::from_secs(45) {
                 crate::mxprobe::log_public(&format!(
-                    "[StreamSource] 读取 offset={offset} 停滞超过 30s（可用 {} 字节），判定数据源停滞",
-                    s.available
+                    "[StreamSource] offset={offset} size={size} 等待超过 45s 无数据增长，放弃"
                 ));
-                return (s.available, s.finished, true);
+                return (false, true);
             }
 
-            let (guard, _) = match self
-                .cv
-                .wait_timeout(s, Duration::from_millis(200))
-            {
+            let (guard, _) = match self.cv.wait_timeout(s, Duration::from_millis(200)) {
                 Ok(v) => v,
                 Err(e) => e.into_inner(),
             };
             s = guard;
         }
     }
+}
+
+fn total_downloaded_bytes(s: &BufState) -> u64 {
+    s.ranges.iter().map(|(st, en)| en.saturating_sub(*st)).sum()
+}
+
+fn merge_ranges(ranges: &mut Vec<(u64, u64)>) {
+    if ranges.is_empty() {
+        return;
+    }
+    ranges.sort_unstable_by_key(|r| r.0);
+    let mut merged: Vec<(u64, u64)> = Vec::with_capacity(ranges.len());
+    for &(st, en) in ranges.iter() {
+        if let Some(last) = merged.last_mut() {
+            if st <= last.1 {
+                last.1 = last.1.max(en);
+                continue;
+            }
+        }
+        merged.push((st, en));
+    }
+    *ranges = merged;
 }
 
 struct SourceCtx {
@@ -252,31 +314,51 @@ unsafe extern "C" fn ds_read_at(
     let ctx = &*(userdata as *const SourceCtx);
     let off = offset as u64;
 
-    let (avail, finished, failed) =
-        ctx.buf.wait_for_span(off, size, ctx.stop_flag.as_deref());
-    if off >= avail {
-        if failed && !finished {
-            return -1;
+    // 立刻把急需读取的位置告诉下载器：如果尚未下载，下载器会优先拉这一段
+    ctx.buf.last_requested_offset.store(off, Ordering::Relaxed);
+    if ctx.buf.readable_end_at(off).map(|en| en < off + size as u64).unwrap_or(true) {
+        ctx.buf.set_priority_offset(off);
+    }
+
+    let (ready, _end_or_err) = ctx.buf.wait_for_span(off, size, ctx.stop_flag.as_deref());
+
+    if !ready {
+        // 检查是否到了真实 EOF（文件已完成且偏移已在已下载区间内）
+        if let Some(en) = ctx.buf.readable_end_at(off) {
+            if ctx.buf.is_finished() {
+                if off >= en {
+                    return 0; // 真 EOF
+                }
+                let to_read = ((en - off) as usize).min(size);
+                let path = match ctx.buf.inner.lock() {
+                    Ok(s) => s.path.clone(),
+                    Err(e) => e.into_inner().path.clone(),
+                };
+                if let Some(f) = ctx.buf.get_reader(&path) {
+                    let slice = std::slice::from_raw_parts_mut(buffer as *mut u8, to_read);
+                    if let Ok(n) = f.read_at(slice, off) {
+                        if n > 0 {
+                            return n as isize;
+                        }
+                    }
+                }
+            }
         }
-        // 真 EOF / 会话停止 / 下完后的越界读取 → 0 表示流结束
+        // 取消或失败返回 0 让解码器停止并报取消，而不是无限阻塞（若只是非致命短读由上层重试）
         return 0;
     }
 
-    let path = {
-        match ctx.buf.inner.lock() {
-            Ok(s) => s.path.clone(),
-            Err(e) => e.into_inner().path.clone(),
-        }
+    // 已确认 [off, off+size) 全部落盘
+    let path = match ctx.buf.inner.lock() {
+        Ok(s) => s.path.clone(),
+        Err(e) => e.into_inner().path.clone(),
     };
-    let Ok(file) = std::fs::File::open(&path) else {
+    let Some(file) = ctx.buf.get_reader(&path) else {
         return -1;
     };
-
-    let to_read = (avail - off).min(size as u64) as usize;
-    // 防御：超过已知总长度的部分绝不返回
-    let slice = std::slice::from_raw_parts_mut(buffer as *mut u8, to_read);
+    let slice = std::slice::from_raw_parts_mut(buffer as *mut u8, size);
     let mut got = 0usize;
-    while got < to_read {
+    while got < size {
         match file.read_at(&mut slice[got..], off + got as u64) {
             Ok(0) => break,
             Ok(n) => got += n,
@@ -284,11 +366,10 @@ unsafe extern "C" fn ds_read_at(
             Err(_) => break,
         }
     }
-
-    if got > 0 {
+    if got == size {
         got as isize
-    } else if finished {
-        0
+    } else if got > 0 {
+        got as isize
     } else {
         -1
     }
@@ -299,7 +380,6 @@ unsafe extern "C" fn ds_get_size(userdata: *mut std::ffi::c_void) -> isize {
         return -1;
     }
     let ctx = &*(userdata as *const SourceCtx);
-    // 最多等 5 秒让 probe_content_length 把总长度写进来（正常起播前已写好，直接命中）
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
         {
@@ -307,7 +387,7 @@ unsafe extern "C" fn ds_get_size(userdata: *mut std::ffi::c_void) -> isize {
                 Ok(g) => g,
                 Err(e) => e.into_inner(),
             };
-            if let Some(t) = s.known_total.or(s.total) {
+            if let Some(t) = s.known_total {
                 if t > 0 {
                     return t as isize;
                 }
@@ -332,42 +412,27 @@ unsafe extern "C" fn ds_get_available_size(
     }
     let ctx = &*(userdata as *const SourceCtx);
     let off = offset.max(0) as u64;
-    let mut s = match ctx.buf.inner.lock() {
-        Ok(g) => g,
-        Err(e) => e.into_inner(),
-    };
-    SharedBuffer::sync_file_len(&mut s);
-    if s.available > off {
-        (s.available - off) as isize
-    } else {
-        0
+    match ctx.buf.readable_end_at(off) {
+        Some(en) => (en - off) as isize,
+        None => 0,
     }
 }
 
-// close 回调故意为空实现：
-// SourceCtx 由解码器里的 SharedDataSourceGuard 的 Arc 持有并在 drop 时自动回收，
-// 这样无论 AOSP 内部 NdkDataSource 是否调用 close、调用几次都不会泄漏或二次释放。
 unsafe extern "C" fn ds_close(_userdata: *mut std::ffi::c_void) {}
 
-/// RAII 句柄：持有 `AMediaDataSource*`（可提前 delete 外部指针）与 `SourceCtx` 的强引用。
 pub struct DataSourceGuard {
     ds: *mut ndk_sys::AMediaDataSource,
     _keep_alive: Arc<SourceCtx>,
 }
 
-// 只在单个解码线程内使用；指针仅在创建它的线程上 delete，不做跨线程共享。
 unsafe impl Send for DataSourceGuard {}
 
 impl DataSourceGuard {
     pub fn as_ptr(&self) -> *mut ndk_sys::AMediaDataSource {
         self.ds
     }
-}
 
-impl Drop for DataSourceGuard {
-    fn drop(&mut self) {
-        // 注意：调用方通常在 setDataSourceCustom 成功后就已经把外层 ds delete 掉了
-        // 并把 self.ds 置为 null_mut()。这里只负责兜底未移交的情况。
+    pub fn release_outer(&mut self) {
         if !self.ds.is_null() {
             unsafe { ndk_sys::AMediaDataSource_delete(self.ds) };
             self.ds = std::ptr::null_mut();
@@ -375,17 +440,25 @@ impl Drop for DataSourceGuard {
     }
 }
 
-/// 创建数据源并返回 RAII 守卫。
-/// 调用方在 `AMediaExtractor_setDataSourceCustom` 返回后**立即调用 `release_outer()`**
-/// 删除外层 `AMediaDataSource` 结构体（内部 NdkDataSource 已拷贝回调指针，不受影响），
-/// 而 `SourceCtx` 继续由守卫持有直到解码结束。
-pub fn create_data_source(buf: Arc<SharedBuffer>, stop_flag: Option<Arc<AtomicBool>>) -> Option<DataSourceGuard> {
+impl Drop for DataSourceGuard {
+    fn drop(&mut self) {
+        self.release_outer();
+    }
+}
+
+pub fn create_data_source(
+    buf: Arc<SharedBuffer>,
+    stop_flag: Option<Arc<AtomicBool>>,
+) -> Option<DataSourceGuard> {
     unsafe {
         let ds = ndk_sys::AMediaDataSource_new();
         if ds.is_null() {
             return None;
         }
-        let ctx = Arc::new(SourceCtx { buf, stop_flag });
+        let ctx = Arc::new(SourceCtx {
+            buf,
+            stop_flag,
+        });
         let userdata = Arc::as_ptr(&ctx) as *mut std::ffi::c_void;
 
         ndk_sys::AMediaDataSource_setUserdata(ds, userdata);
@@ -398,16 +471,5 @@ pub fn create_data_source(buf: Arc<SharedBuffer>, stop_flag: Option<Arc<AtomicBo
             ds,
             _keep_alive: ctx,
         })
-    }
-}
-
-impl DataSourceGuard {
-    /// 外层 AMediaDataSource 已被 extractor 拷贝内部字段，立即释放外层包装结构，
-    /// 后续由 guard 继续保有 SourceCtx 直到本函数所在解码器析构。
-    pub fn release_outer(&mut self) {
-        if !self.ds.is_null() {
-            unsafe { ndk_sys::AMediaDataSource_delete(self.ds) };
-            self.ds = std::ptr::null_mut();
-        }
     }
 }

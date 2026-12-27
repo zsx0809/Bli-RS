@@ -26,6 +26,8 @@ static AUDIO_CLOCK: Mutex<Option<std::sync::Arc<crate::audio_out::PlayClock>>> =
 /// 这样后台期间下载的进度不会丢。
 static CURRENT_BUFFER: Mutex<Option<std::sync::Arc<crate::stream_source::SharedBuffer>>> =
     Mutex::new(None);
+static CURRENT_AUDIO_BUFFER: Mutex<Option<std::sync::Arc<crate::stream_source::SharedBuffer>>> =
+    Mutex::new(None);
 /// 当前会话所有下载任务的取消标志：切视频/返回首页时立即置位，旧下载线程立刻停止抢带宽和写盘
 static DOWNLOAD_CANCELS: Mutex<Vec<std::sync::Arc<AtomicBool>>> = Mutex::new(Vec::new());
 /// 后台重建视频解码器的代数（防多次 Resume/Start 叠加起多个解码器）
@@ -468,8 +470,8 @@ pub fn play(window: slint::Weak<AppWindow>, bvid: String, auto_play: bool) {
                 let face = d.owner_face.clone();
                 let pic = d.pic.clone();
 
-                // 粉丝数 / 投稿数：单独请求，失败就不显示（不拖累播放）
-                let (follower, video_cnt) = rt.block_on(client.up_stat(d.owner_mid));
+                // 粉丝数 / 投稿数在后台线程异步拉取，绝不阻塞 play_url 起播
+                spawn_up_stat(w_clone.clone(), client.clone(), owner_mid, my_session);
 
                 let raw = RawDetail {
                     views: d.views_str(),
@@ -484,12 +486,8 @@ pub fn play(window: slint::Weak<AppWindow>, bvid: String, auto_play: bool) {
                     desc: d.desc,
                     author: d.owner_name,
                     is_vertical: is_vert,
-                    up_fans: follower
-                        .map(|n| format!("{}粉", fmt_count(n)))
-                        .unwrap_or_default(),
-                    up_videos: video_cnt
-                        .map(|n| format!("{}视频", fmt_count(n)))
-                        .unwrap_or_default(),
+                    up_fans: String::new(),
+                    up_videos: String::new(),
                 };
 
                 let w_detail = w_clone.clone();
@@ -587,7 +585,69 @@ pub fn play(window: slint::Weak<AppWindow>, bvid: String, auto_play: bool) {
             spawn_comment_load(w_clone.clone(), client.clone(), aid, owner_mid, my_session);
         }
 
-        // 3.3 拉取相关视频推荐
+        // 3.3 相关视频推荐放独立后台线程拉取，绝不挡在 play_url 前面拖慢起播
+        spawn_related_load(w_clone.clone(), client.clone(), bvid.clone(), my_session);
+
+        if PLAY_SESSION.load(Ordering::SeqCst) != my_session {
+            crate::mxprobe::log_public(&format!("[Session] 会话 {my_session} 已失效，退出"));
+            return;
+        }
+
+        // 3.4 拿播放地址与媒体流（按用户选择的清晰度请求 qn）
+        let qn_req = {
+            let d = DESIRED_QN.load(Ordering::SeqCst);
+            if d > 0 { d } else { 80 }
+        };
+        let info = match rt.block_on(client.play_url_with_qn(&bvid, cid, qn_req)) {
+            Ok(v) => v,
+            Err(e) => {
+                report_fail_for(&w_clone, my_session, format!("获取播放地址失败: {e}"));
+                return;
+            }
+        };
+
+        if PLAY_SESSION.load(Ordering::SeqCst) != my_session {
+            crate::mxprobe::log_public(&format!("[Session] 会话 {my_session} 已失效，退出"));
+            return;
+        }
+
+        // 挑轨道 + 起播。抽成函数是因为切换清晰度也要走同一条路
+        //（但那条路不该重拉详情/评论/相关推荐）。
+        start_from_playinfo(
+            w_clone.clone(),
+            my_session,
+            bvid.clone(),
+            client.clone(),
+            info,
+            auto_play,
+        );
+    });
+}
+
+fn spawn_up_stat(w_clone: slint::Weak<AppWindow>, client: bli_protocol::BiliClient, mid: u64, my_session: u64) {
+    std::thread::spawn(move || {
+        let Ok(rt) = tokio::runtime::Builder::new_current_thread().enable_all().build() else { return };
+        let (follower, video_cnt) = rt.block_on(client.up_stat(mid));
+        if PLAY_SESSION.load(Ordering::SeqCst) != my_session {
+            return;
+        }
+        let fans_str = follower.map(|n| format!("{}粉", fmt_count(n))).unwrap_or_default();
+        let vid_str = video_cnt.map(|n| format!("{}视频", fmt_count(n))).unwrap_or_default();
+        let _ = w_clone.upgrade_in_event_loop(move |w| {
+            if PLAY_SESSION.load(Ordering::SeqCst) != my_session {
+                return;
+            }
+            let mut cur = w.get_current_detail();
+            if !fans_str.is_empty() { cur.up_fans = fans_str.into(); }
+            if !vid_str.is_empty() { cur.up_videos = vid_str.into(); }
+            w.set_current_detail(cur);
+        });
+    });
+}
+
+fn spawn_related_load(w_clone: slint::Weak<AppWindow>, client: bli_protocol::BiliClient, bvid: String, my_session: u64) {
+    std::thread::spawn(move || {
+        let Ok(rt) = tokio::runtime::Builder::new_current_thread().enable_all().build() else { return };
         let rel_res = rt.block_on(client.related_videos(&bvid));
         if PLAY_SESSION.load(Ordering::SeqCst) != my_session {
             return;
@@ -611,22 +671,10 @@ pub fn play(window: slint::Weak<AppWindow>, bvid: String, auto_play: bool) {
                     })
                     .collect();
 
-                // 存一份全局纯数据，供后台轮询线程自动连播时安全访问
                 if let Ok(mut g) = CURRENT_RELATED.lock() {
                     *g = raw_rel.clone();
                 }
 
-                // 相关推荐的封面：**全部**都要下。
-                //
-                // 之前是 .take(12) —— 那是「详情页推荐流只有十来个封面、
-                // 剩下的全是灰块」的直接原因。当时大概是想着「先下够首屏」，
-                // 但推荐列表本来就只有二三十条，省这点请求毫无意义，
-                // 反而让人以为列表坏了。
-                //
-                // 现在改成全部交给 cover 模块的并发加载器（6 路并发 + 磁盘缓存），
-                // 首屏那次进详情页会把整列都填满；第二次进同一个视频时
-                // 全部命中本地缓存，一个网络请求都不发。
-                // 封面清单必须在 raw_rel 被 move 进下面那个闭包**之前**取出来
                 let cover_items: Vec<(String, String)> = raw_rel
                     .iter()
                     .filter(|r| !r.cover_url.is_empty())
@@ -699,40 +747,6 @@ pub fn play(window: slint::Weak<AppWindow>, bvid: String, auto_play: bool) {
                 crate::mxprobe::log_public(&format!("[Player] 获取相关推荐失败: {e}"));
             }
         }
-
-        if PLAY_SESSION.load(Ordering::SeqCst) != my_session {
-            crate::mxprobe::log_public(&format!("[Session] 会话 {my_session} 已失效，退出"));
-            return;
-        }
-
-        // 3.4 拿播放地址与媒体流（按用户选择的清晰度请求 qn）
-        let qn_req = {
-            let d = DESIRED_QN.load(Ordering::SeqCst);
-            if d > 0 { d } else { 80 }
-        };
-        let info = match rt.block_on(client.play_url_with_qn(&bvid, cid, qn_req)) {
-            Ok(v) => v,
-            Err(e) => {
-                report_fail_for(&w_clone, my_session, format!("获取播放地址失败: {e}"));
-                return;
-            }
-        };
-
-        if PLAY_SESSION.load(Ordering::SeqCst) != my_session {
-            crate::mxprobe::log_public(&format!("[Session] 会话 {my_session} 已失效，退出"));
-            return;
-        }
-
-        // 挑轨道 + 起播。抽成函数是因为切换清晰度也要走同一条路
-        //（但那条路不该重拉详情/评论/相关推荐）。
-        start_from_playinfo(
-            w_clone.clone(),
-            my_session,
-            bvid.clone(),
-            client.clone(),
-            info,
-            auto_play,
-        );
     });
 }
 
@@ -936,7 +950,7 @@ fn start_playback(
                 break;
             }
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                if buffer.available_now() >= 16 * 1024 || buffer.is_finished() {
+                if buffer.contiguous_prefix() >= 16 * 1024 || buffer.is_finished() {
                     crate::mxprobe::log_public("[Player] 已缓冲 >=16KB，提前起播");
                     break;
                 }
@@ -959,7 +973,7 @@ fn start_playback(
     }
 
     // 若下载彻底失败且文件头都没下到：立刻给出明确原因，不再进 Surface/解码器折腾出 -10000
-    if buffer.is_failed() && buffer.available_now() < 1024 {
+    if buffer.is_failed() && buffer.contiguous_prefix() < 1024 {
         vcancel.store(true, Ordering::Relaxed);
         report_fail_for(
             &w_clone,
@@ -998,7 +1012,7 @@ fn start_playback(
             crate::mxprobe::log_public("[Audio] 音频首段等待超时，继续尝试解码");
         }
 
-        let audio_ready_ok = !abuf.is_failed() && (abuf.available_now() > 0 || abuf.is_finished());
+        let audio_ready_ok = !abuf.is_failed() && (abuf.contiguous_prefix() > 0 || abuf.is_finished());
         if !audio_ready_ok {
             acancel.store(true, Ordering::Relaxed);
             crate::mxprobe::log_public("[Audio] 音频不可用，跳过音频解码器，视频独立走时");
@@ -1020,6 +1034,9 @@ fn start_playback(
                         crate::mxprobe::log_public(&format!("[Audio] 解码失败: {e}"));
                     };
 
+                    if let Ok(mut gb) = CURRENT_AUDIO_BUFFER.lock() {
+                        *gb = Some(abuf.clone());
+                    }
                     let adec = crate::audio_decoder::AudioDecoder::start(abuf, ao.clone(), a_err);
                     if let Ok(mut cur) = AUDIO_DECODER.lock() {
                         if let Some(mut old) = cur.take() {
@@ -1627,7 +1644,7 @@ fn spawn_stream_download(
         cleanup_stale_session_files(&bvid_for_link, kind_char, &path_dl);
 
         const CHUNK_SIZE: u64 = 2 * 1024 * 1024; // 2 MB 有界分段
-        let mut cursor: u64 = 0;
+        let mut seq_cursor: u64 = 0;
         let mut tx_opt = Some(tx_ready);
         let mut consecutive_failures: u32 = 0;
         let mut total_ready_sent = false;
@@ -1641,55 +1658,100 @@ fn spawn_stream_download(
                 return;
             }
 
-            // 若已知总长且已下完
+            // 全片已下完检查
             if let Some(total) = total_len {
-                if cursor >= total {
+                if seq_cursor >= total {
                     buffer_dl.finish(total);
                     if let Some(tx) = tx_opt.take() {
                         let _ = tx.send(());
                     }
                     crate::mxprobe::log_public(&format!(
-                        "[{label}] 下载完成 {:.1} MB",
+                        "[{label}] 顺序下载完成 {:.1} MB",
                         total as f64 / 1_048_576.0
                     ));
                     return;
                 }
             }
 
-            let end = match total_len {
-                Some(total) => (cursor + CHUNK_SIZE).min(total),
-                None => cursor + CHUNK_SIZE,
+            // ==========================================================
+            // 优先下载判定：解码器当前急需读取的 priority_offset 如果还没下好，
+            // 立即放下顺序游标，先去把目标区间下好（用于支持任意 seek 立即响应）。
+            // ==========================================================
+            let prio = buffer_dl.priority();
+            let prio_target: Option<u64> = if prio > 0
+                && buffer_dl.readable_end_at(prio).map(|en| en < prio + 64 * 1024).unwrap_or(true)
+            {
+                Some(prio)
+            } else {
+                None
+            };
+
+            let (range_start, range_end, is_priority_job): (u64, u64, bool) = if let Some(p) = prio_target {
+                let total = total_len.unwrap_or(u64::MAX);
+                let st = (p / CHUNK_SIZE) * CHUNK_SIZE; // 2MB 对齐
+                let en = (st + 4 * CHUNK_SIZE).min(total);
+                (st, en.max(st), true)
+            } else {
+                // 顺序任务：从头游标 seq_cursor 往后找下一段未写区间（跳过已优先下好的区间）
+                let mut cur = seq_cursor;
+                while let Some(en) = buffer_dl.readable_end_at(cur) {
+                    cur = en;
+                    if total_len.map(|t| cur >= t).unwrap_or(false) {
+                        break;
+                    }
+                }
+                let total = total_len.unwrap_or(u64::MAX);
+                let en = (cur + CHUNK_SIZE).min(total);
+                if cur >= en {
+                    // 已覆盖到末尾（例如全是优先下载拼满了）
+                    let real = std::fs::metadata(&path_dl).map(|m| m.len()).unwrap_or(cur);
+                    buffer_dl.finish(real.max(cur));
+                    if let Some(tx) = tx_opt.take() {
+                        let _ = tx.send(());
+                    }
+                    return;
+                }
+                (cur, en, false)
+            };
+
+            // 顺序任务前若已存在空洞（前面跳过去优先下载过），优先补顺序前缀以保持 [0..seq_cursor) 连续
+            let seq_prefix = buffer_dl.contiguous_prefix();
+            let (range_start, range_end, is_priority_job) = if !is_priority_job && seq_prefix < seq_cursor {
+                // 补顺序前缀空洞：从 seq_prefix 开始下
+                let total = total_len.unwrap_or(u64::MAX);
+                let en = (seq_prefix + CHUNK_SIZE).min(range_end.max(seq_prefix + CHUNK_SIZE)).min(total);
+                (seq_prefix, en, false)
+            } else {
+                (range_start, range_end, is_priority_job)
             };
 
             let buffer_prog = buffer_dl.clone();
             let res = rt_dl.block_on(client.download_stream_chunk(
                 &urls_dl,
                 &path_dl,
-                cursor,
-                end,
+                range_start,
+                range_end,
                 &cancel_dl,
-                &|abs_pos: u64| {
-                    // 实时推进可读边界（回调传的是绝对文件位置）
-                    buffer_prog.advance_to(abs_pos);
+                &|st: u64, cur_end: u64| {
+                    buffer_prog.mark_range_written(st, cur_end);
                 },
             ));
 
             match res {
                 Ok(w) => {
                     consecutive_failures = 0;
-                    let prev_cursor = cursor;
-                    // 以文件真实连续写入长度为准，确保游标/缓冲/磁盘完全一致
-                    let disk_now = std::fs::metadata(&path_dl).map(|m| m.len()).unwrap_or(cursor);
-                    if disk_now > cursor {
-                        cursor = disk_now;
-                        buffer_dl.advance_to(cursor);
+                    if w > 0 {
+                        buffer_dl.mark_range_written(range_start, range_start + w);
                     }
+                    // 更新顺序游标：连续前缀推进到哪里，seq_cursor 就跟到哪里
+                    let prefix_now = buffer_dl.contiguous_prefix();
+                    seq_cursor = seq_cursor.max(prefix_now);
 
-                    let expected_len = end.saturating_sub(prev_cursor);
+                    let have_prefix = buffer_dl.contiguous_prefix();
                     if !total_ready_sent
-                        && (cursor >= first_chunk_threshold
-                            || cursor >= 32 * 1024
-                            || total_len.map(|t| cursor >= t).unwrap_or(false))
+                        && (have_prefix >= first_chunk_threshold
+                            || have_prefix >= 64 * 1024
+                            || total_len.map(|t| have_prefix >= t).unwrap_or(false))
                     {
                         total_ready_sent = true;
                         if let Some(tx) = tx_opt.take() {
@@ -1697,9 +1759,9 @@ fn spawn_stream_download(
                         }
                     }
 
-                    // 未知总长时：请求区间未拿满说明服务端已吐完所有字节，就是真实 EOF
-                    if total_len.is_none() && (w == 0 || w < expected_len) {
-                        let final_size = std::fs::metadata(&path_dl).map(|m| m.len()).unwrap_or(cursor);
+                    if total_len.is_none() && w < (range_end - range_start) {
+                        // 未知总长且拉满剩余 → EOF
+                        let final_size = std::fs::metadata(&path_dl).map(|m| m.len()).unwrap_or(range_start + w);
                         buffer_dl.finish(final_size);
                         if let Some(tx) = tx_opt.take() {
                             let _ = tx.send(());
@@ -1711,10 +1773,9 @@ fn spawn_stream_download(
                         return;
                     }
 
-                    // 若已知总长但实际磁盘文件没增长（异常情况），按失败退避处理防死循环
-                    if total_len.is_some() && cursor == prev_cursor {
+                    if w == 0 {
                         consecutive_failures += 1;
-                        std::thread::sleep(std::time::Duration::from_millis(300));
+                        std::thread::sleep(std::time::Duration::from_millis(250));
                     }
                 }
                 Err(e) => {
@@ -1724,32 +1785,18 @@ fn spawn_stream_download(
                         buffer_dl.cancel();
                         return;
                     }
-                    // 失败期间可能已经写入了部分字节：以磁盘文件真实连续大小为游标继续（前提是游标单调递增且不超当前段末尾）
-                    let disk_len = std::fs::metadata(&path_dl).map(|m| m.len()).unwrap_or(cursor);
-                    // 注意：预分配未写部分可能造成文件长度大于已写长度？不，OpenOptions 没有 set_len，
-                    // 文件长度严格等于实际已写最大偏移，因此 disk_len 就是已写入的最大字节位置！
-                    if disk_len > cursor {
-                        cursor = disk_len;
-                        buffer_dl.advance_to(cursor);
-                    }
-
                     consecutive_failures += 1;
                     crate::mxprobe::log_public(&format!(
-                        "[{label}] 分块 [{cursor}..{end}) 下载受阻({e})，第 {consecutive_failures} 次换源重试（已下 {:.1} MB）",
-                        cursor as f64 / 1_048_576.0
+                        "[{label}] 分块 [{range_start}..{range_end}) 下载受阻({e})，第 {consecutive_failures} 次换源重试"
                     ));
 
-                    // 累计失败过多（例如充电专属视频 403 永远拿不到）时放弃，防止无限空转
-                    if consecutive_failures >= 20 {
-                        crate::mxprobe::log_public(&format!("[{label}] 连续失败 20 次，放弃下载"));
+                    if consecutive_failures >= 30 {
+                        crate::mxprobe::log_public(&format!("[{label}] 连续失败 30 次，放弃下载"));
                         buffer_dl.fail();
-                        // 直接 drop 发送端（不发 ready），让 rx_ready 收到 Disconnected，
-                        // start_playback 立即识别 is_failed() 报错，不再干等超时。
                         drop(tx_opt.take());
                         return;
                     }
-
-                    let backoff_ms = (250 * consecutive_failures.min(8) as u64).min(2000);
+                    let backoff_ms = (200 * consecutive_failures.min(10) as u64).min(2000);
                     std::thread::sleep(std::time::Duration::from_millis(backoff_ms));
                 }
             }
@@ -2170,6 +2217,11 @@ fn stop_current() {
             buf.cancel();
         }
     }
+    if let Ok(mut g) = CURRENT_AUDIO_BUFFER.lock() {
+        if let Some(buf) = g.take() {
+            buf.cancel();
+        }
+    }
 
     PENDING_STREAM.lock().ok().map(|mut p| p.take());
 }
@@ -2448,6 +2500,25 @@ pub fn seek_to(frac: f32) {
 /// 把同一个目标 PTS 交给音视频两条解码线程。
 fn seek_all(target_us: i64) {
     let mut did = false;
+
+    // 立即把估算目标字节偏移设成下载优先级（估算值），解码器 seekTo 一读精确 moof 偏移会再覆盖为精确值
+    let dur = DURATION_US.load(Ordering::SeqCst);
+    if dur > 0 {
+        if let Ok(g) = CURRENT_BUFFER.lock() {
+            if let Some(buf) = g.as_ref() {
+                let est_total = buf.readable_end_at(0).unwrap_or(0).max(8 * 1024 * 1024);
+                let est_pos = ((target_us as f64 / dur as f64) * est_total as f64) as u64;
+                buf.set_priority_offset(est_pos);
+            }
+        }
+        if let Ok(g) = CURRENT_AUDIO_BUFFER.lock() {
+            if let Some(buf) = g.as_ref() {
+                let est_total = buf.readable_end_at(0).unwrap_or(0).max(2 * 1024 * 1024);
+                let est_pos = ((target_us as f64 / dur as f64) * est_total as f64) as u64;
+                buf.set_priority_offset(est_pos);
+            }
+        }
+    }
 
     if let Ok(cur) = CURRENT.lock() {
         if let Some(dec) = cur.as_ref() {

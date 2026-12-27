@@ -250,19 +250,39 @@ fn decode_loop(
         let timeout = Duration::from_millis(8);
         let mut first_pts: Option<i64> = None;
         let mut seek_drop_until_us: Option<i64> = None;
-        // 当前 seek 目标基准（供时钟重置用）：必须在 consume seek 时记录
         let mut last_target_us: i64 = 0;
+        // seek 未完成时的重试状态：(目标 us, 首次发起时刻, 上次尝试时刻, 已试次数)
+        let mut pending_seek: Option<(i64, std::time::Instant, std::time::Instant, u32)> = None;
 
         while !output_done && !stop.load(Ordering::Relaxed) {
-            // 同步外部 cancel：即使 AudioDecoder 停了也要立即唤醒卡在 readAt 的读
             if stop.load(Ordering::Relaxed) || read_stop.load(Ordering::Relaxed) {
                 read_stop.store(true, Ordering::Relaxed);
                 buffer.notify_all();
                 break;
             }
 
-            // ---- seek 处理（优先于暂停检查）----
-            let want_seek = seek_target.swap(-1, Ordering::SeqCst);
+            // ---- seek 处理：外部新 seek 优先；旧 seek 若因数据未到失败，每 700ms 自动重试一次 ----
+            let mut want_seek = seek_target.swap(-1, Ordering::SeqCst);
+            if want_seek >= 0 {
+                // 新外部 seek 覆盖旧 pending
+                pending_seek = None;
+            } else if let Some((target, first_at, last_try, cnt)) = pending_seek {
+                if first_at.elapsed() > Duration::from_secs(15) || cnt >= 30 {
+                    crate::mxprobe::log_public(&format!(
+                        "[Audio][Seek] 目标 {target}us 重试 15s 仍未定位成功，放弃"
+                    ));
+                    pending_seek = None;
+                } else if last_try.elapsed() >= Duration::from_millis(700) {
+                    want_seek = target;
+                    pending_seek = Some((
+                        target,
+                        first_at,
+                        std::time::Instant::now(),
+                        cnt + 1,
+                    ));
+                }
+            }
+
             if want_seek >= 0 {
                 const SEEK_TO_CLOSEST_SYNC: i32 = 2;
                 let r = crate::video_decoder::raw_extractor::AMediaExtractor_seekTo(
@@ -274,20 +294,30 @@ fn decode_loop(
                     "[Audio][Seek] extractor.seekTo({want_seek}us) -> {r}"
                 ));
                 if r == 0 {
-                    // 若此前已读到音频 EOS，seek 回非末尾后必须重建解码器状态以退出 EOS 模式
-                    if audio_ended || input_done {
-                        codec.flush().ok();
-                    } else {
-                        codec.flush().ok();
-                    }
+                    codec.flush().ok();
                     input_done = false;
                     audio_ended = false;
+                    first_pts = None;
                     last_target_us = want_seek;
-                    // 只有当 seek 目标确实远离末尾时才要求丢弃旧帧（重播 seek 0 也丢弃到 0 即可）
                     seek_drop_until_us = if want_seek > 0 { Some(want_seek) } else { None };
                     output.seek_to(want_seek);
-                    // 如果时钟已被 seek 恢复（非暂停），保持当前暂停状态设置
-                    first_pts = None;
+                    pending_seek = None;
+                } else {
+                    // 目标区域还没下到时返回非 0：记录待重试，同时让解码器不要被卡在未完成状态
+                    pending_seek = match pending_seek {
+                        Some((_, first_at, _, cnt)) => Some((
+                            want_seek,
+                            first_at,
+                            std::time::Instant::now(),
+                            cnt + 1,
+                        )),
+                        None => Some((
+                            want_seek,
+                            std::time::Instant::now(),
+                            std::time::Instant::now(),
+                            1,
+                        )),
+                    };
                 }
             }
 

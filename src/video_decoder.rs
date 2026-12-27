@@ -388,38 +388,68 @@ fn decode_loop(
         let mut seek_drop_until_us: Option<i64> = None;
         let mut avsync_tick: u32 = 0;
         let mut last_seek_serial = controls.seek_serial.load(Ordering::SeqCst);
+        let mut pending_seek: Option<(i64, Instant, Instant, u32)> = None;
         // 暂停期间执行了 seek：标记需要解码并送显一帧目标画面后继续保持暂停
         let mut paused_seek_preview_pending = false;
 
         // 用于在 EOS 驻留 / 暂停期间响应停止与 seek 的小睡眠
         while !stop.load(Ordering::Relaxed) {
-            // ---- 1. seek 优先于暂停处理：暂停状态下也能拖动进度条 / 跳帧回看 ----
-            if let Some(target_us) = controls.take_seek() {
+            // ---- 1. seek 优先于暂停处理（含未完成目标区的自动重试）----
+            let mut target_seek = controls.take_seek();
+            if target_seek.is_none() {
+                if let Some((target, first_at, last_try, cnt)) = pending_seek {
+                    if first_at.elapsed() > Duration::from_secs(18) || cnt >= 35 {
+                        crate::mxprobe::log_public(&format!(
+                            "[Seek] video seekTo({target}us) 等待数据定位 18s 未果，放弃"
+                        ));
+                        pending_seek = None;
+                    } else if last_try.elapsed() >= Duration::from_millis(700) {
+                        target_seek = Some(target);
+                        pending_seek = Some((target, first_at, Instant::now(), cnt + 1));
+                    }
+                }
+            }
+
+            if let Some(target_us) = target_seek {
+                if controls.seek_serial.load(Ordering::SeqCst) != last_seek_serial {
+                    // 外部在此期间发起了更新的一次 seek，放弃本次过渡目标
+                    pending_seek = None;
+                    last_seek_serial = controls.seek_serial.load(Ordering::SeqCst);
+                    continue;
+                }
+                // 若在暂停态预览，不标记为 ended
                 const SEEK_TO_PREVIOUS_SYNC: i32 = 0;
-                let r = raw_extractor::AMediaExtractor_seekTo(ex, target_us, SEEK_TO_PREVIOUS_SYNC);
+                const SEEK_TO_CLOSEST_SYNC: i32 = 2;
+                let mut r = raw_extractor::AMediaExtractor_seekTo(ex, target_us, SEEK_TO_PREVIOUS_SYNC);
+                if r != 0 {
+                    // 退一步试 CLOSEST_SYNC
+                    r = raw_extractor::AMediaExtractor_seekTo(ex, target_us, SEEK_TO_CLOSEST_SYNC);
+                }
                 crate::mxprobe::log_public(&format!(
                     "[Seek] video seekTo({target_us}us) -> {r}"
                 ));
                 if r == 0 {
-                    // EOS 后 MediaCodec 内部状态处于 EOS 模式，仅 flush 部分机型无法恢复输入：
-                    // 直接 stop -> configure -> start 重建干净状态机。
+                    pending_seek = None;
                     if eos_rendered || input_done {
                         codec.stop().ok();
                         match build_and_configure_codec(&mime, &format, &surface_ref) {
                             Ok(new_c) => {
                                 codec = new_c;
                                 if let Err(e) = codec.start() {
+                                    raw_extractor::AMediaExtractor_delete(ex);
+                                    drop(ds_guard);
                                     return Err(format!("seek 后重启解码器失败: {e:?}"));
                                 }
                             }
                             Err(e) => {
-                                // Surface 可能被系统换了：重新拿一次再试
                                 if let Some(fresh_s) = acquire_surface_now() {
                                     surface_ref = fresh_s;
                                     codec = build_and_configure_codec(&mime, &format, &surface_ref)
                                         .map_err(|e2| format!("seek 后重配失败: {e2}"))?;
                                     codec.start().map_err(|e2| format!("重启 start 失败: {e2:?}"))?;
                                 } else {
+                                    raw_extractor::AMediaExtractor_delete(ex);
+                                    drop(ds_guard);
                                     return Err(format!("seek 后重配失败: {e}"));
                                 }
                             }
@@ -429,7 +459,6 @@ fn decode_loop(
                     }
                     input_done = false;
                     eos_rendered = false;
-                    seeking_flush_needed = true;
                     first_pts = None;
                     start_instant = None;
                     seek_drop_until_us = if target_us > 0 { Some(target_us) } else { None };
@@ -438,6 +467,21 @@ fn decode_loop(
                     if controls.is_paused() {
                         paused_seek_preview_pending = true;
                     }
+                } else {
+                    // 目标字节区间还没下好时 seek 会失败：记录 pending 定期重试；
+                    // 同时继续本轮的常规输入读取，让解码器继续消费已下到的区间（不再僵死！）
+                    let next = match pending_seek {
+                        Some((_, first_at, _, cnt)) => Some((
+                            target_us,
+                            first_at,
+                            Instant::now(),
+                            cnt + 1,
+                        )),
+                        None => Some((target_us, Instant::now(), Instant::now(), 1)),
+                    };
+                    pending_seek = next;
+                    last_seek_serial = controls.seek_serial.load(Ordering::SeqCst);
+                    // 保持原来的 eos/input_done 状态不变（不重置它们以免卡在假暂停）
                 }
             }
 
