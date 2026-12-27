@@ -1121,6 +1121,7 @@ fn start_playback(
     }
 
     crate::mxprobe::log_public(&format!("[Player] 启动解码器: session={my_session}, path={}", path.display()));
+    let clock_for_first_frame = shared_clock.clone();
     let dec = crate::video_decoder::VideoDecoder::start(
         buffer,
         shared_clock.clone(),
@@ -1762,13 +1763,13 @@ fn spawn_stream_download(
 
             // 顺序任务前若已存在空洞（前面跳过去优先下载过），优先补顺序前缀以保持 [0..seq_cursor) 连续
             let seq_prefix = buffer_dl.contiguous_prefix();
-            let (range_start, range_end, is_priority_job) = if !is_priority_job && seq_prefix < seq_cursor {
+            let (range_start, range_end) = if !is_priority_job && seq_prefix < seq_cursor {
                 // 补顺序前缀空洞：从 seq_prefix 开始下
                 let total = total_len.unwrap_or(u64::MAX);
                 let en = (seq_prefix + CHUNK_SIZE).min(range_end.max(seq_prefix + CHUNK_SIZE)).min(total);
-                (seq_prefix, en, false)
+                (seq_prefix, en)
             } else {
-                (range_start, range_end, is_priority_job)
+                (range_start, range_end)
             };
 
             let buffer_prog = buffer_dl.clone();
