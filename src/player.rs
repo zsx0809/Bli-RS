@@ -327,7 +327,6 @@ fn resume_video_after_background() {
                 *cur = Some(dec);
             }
         }
-        let _ = w_clone;
     });
 }
 
@@ -959,6 +958,17 @@ fn start_playback(
         return;
     }
 
+    // 若下载彻底失败且文件头都没下到：立刻给出明确原因，不再进 Surface/解码器折腾出 -10000
+    if buffer.is_failed() && buffer.available_now() < 1024 {
+        vcancel.store(true, Ordering::Relaxed);
+        report_fail_for(
+            &w_clone,
+            my_session,
+            "视频流下载失败：CDN 多次拒绝连接（可能账号无权限或当前网络被限制），请点重试或切换清晰度".into(),
+        );
+        return;
+    }
+
     // 3.6 等 Surface 就绪（返回 RAII NativeWindowRef，引用计数 +1）
     let Some(win_ref) = wait_surface() else {
         vcancel.store(true, Ordering::Relaxed);
@@ -1481,6 +1491,18 @@ fn spawn_comment_faces_by_rpid(
     });
 }
 
+fn cleanup_stale_session_files(bvid: &str, kind: char, keep: &std::path::Path) {
+    let prefix = format!("{kind}_{bvid}_");
+    if let Ok(entries) = std::fs::read_dir(crate::cache::video_dir()) {
+        for e in entries.flatten() {
+            let name = e.file_name().to_string_lossy().to_string();
+            if name.starts_with(&prefix) && name.ends_with(".m4s") && e.path() != keep {
+                let _ = std::fs::remove_file(e.path());
+            }
+        }
+    }
+}
+
 /// 会话级流文件路径：v_<bvid>_<session>.m4s。
 /// 每个会话独立 inode，旧解码器异步 join 期间即使还在读旧文件也绝不会读到新会话正在写入的数据。
 fn session_stream_path(bvid: &str, kind: char, session: u64) -> std::path::PathBuf {
@@ -1489,7 +1511,7 @@ fn session_stream_path(bvid: &str, kind: char, session: u64) -> std::path::PathB
 
 /// 查找同 bvid 同类型已有的完整缓存并硬链接到本次会话路径（省流量且不动旧 inode）。
 /// 若存在旧会话残留的不同内容文件则顺手清掉。
-fn link_cached_if_any(bvid: &str, kind: char, session: u64, total: Option<u64>, dest: &std::path::Path) {
+fn link_cached_if_any(bvid: &str, kind: char, _session: u64, total: Option<u64>, dest: &std::path::Path) {
     let prefix = format!("{kind}_{bvid}_");
     if let Ok(entries) = std::fs::read_dir(crate::cache::video_dir()) {
         for e in entries.flatten() {
@@ -1721,10 +1743,9 @@ fn spawn_stream_download(
                     if consecutive_failures >= 20 {
                         crate::mxprobe::log_public(&format!("[{label}] 连续失败 20 次，放弃下载"));
                         buffer_dl.fail();
-                        // 通知 ready 接收端释放等待，让它走失败分支报错
-                        if let Some(tx) = tx_opt.take() {
-                            let _ = tx.send(());
-                        }
+                        // 直接 drop 发送端（不发 ready），让 rx_ready 收到 Disconnected，
+                        // start_playback 立即识别 is_failed() 报错，不再干等超时。
+                        drop(tx_opt.take());
                         return;
                     }
 
@@ -1885,7 +1906,7 @@ fn spawn_progress_poller(window: slint::Weak<AppWindow>, session: u64, duration_
                     (
                         d.controls.last_pts_us(),
                         d.controls.has_ended(),
-                        d.controls.seek_serial.load(Ordering::Relaxed),
+                        d.controls.seek_serial(),
                         d.controls.is_paused(),
                     )
                 }),
@@ -1980,7 +2001,7 @@ fn spawn_progress_poller(window: slint::Weak<AppWindow>, session: u64, duration_
                 prev_raw_pts = pts;
 
                 let frac = (show_pts as f64 / duration_us as f64).clamp(0.0, 1.0) as f32;
-                let cur_secs = (show_pts.max(0) / 1_000_000);
+                let cur_secs = show_pts.max(0) / 1_000_000;
                 let _ = window.upgrade_in_event_loop(move |ui| {
                     ui.set_play_progress(frac);
                     ui.set_play_time_current(fmt_time(cur_secs).into());
@@ -2626,7 +2647,7 @@ pub fn set_quality(window: slint::Weak<AppWindow>, index: i32) {
 
         // 只切流，不改封面/标题/评论；is_ready 清掉让封面短暂垫底，首帧出来即恢复
         let w_reset = window.clone();
-        let _ = w_reset.upgrade_in_event_loop(|w| {
+        let _ = w_reset.upgrade_in_event_loop(move |w| {
             let mut d = w.get_current_detail();
             d.is_ready = false;
             w.set_current_detail(d);

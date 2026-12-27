@@ -155,6 +155,9 @@ impl Controls {
     pub fn has_ended(&self) -> bool {
         self.ended.load(Ordering::SeqCst)
     }
+    pub fn seek_serial(&self) -> u64 {
+        self.seek_serial.load(Ordering::Relaxed)
+    }
     fn mark_ended(&self) {
         self.ended.store(true, Ordering::SeqCst);
     }
@@ -243,16 +246,11 @@ unsafe fn build_and_configure_codec(
             continue;
         };
         // 先持有 RAII 引用，保证 configure 期间 NativeWindow 始终存活，绝不从临时值借裸指针
-        let mut held_fresh: Option<NativeWindowRef> = None;
-        let target = if attempt == 0 {
-            surface.as_nonnull()
-        } else {
-            held_fresh = acquire_surface_now();
-            held_fresh
-                .as_ref()
-                .and_then(|w| w.as_nonnull())
-                .or_else(|| surface.as_nonnull())
-        };
+        let held_fresh: Option<NativeWindowRef> = if attempt > 0 { acquire_surface_now() } else { None };
+        let target = held_fresh
+            .as_ref()
+            .and_then(|w| w.as_nonnull())
+            .or_else(|| surface.as_nonnull());
         if let Some(nn) = target {
             // 注意：这里必须让 NativeWindow 在 configure 成功期间存活，且释放多出来的引用。
             // clone_from_ptr 会为 NativeWindow 自己 acquire 一份，drop 时 release 掉，
@@ -389,7 +387,6 @@ fn decode_loop(
         let mut on_first_frame = Some(on_first_frame);
         let mut seek_drop_until_us: Option<i64> = None;
         let mut avsync_tick: u32 = 0;
-        let mut aligned_once = false;
         let mut last_seek_serial = controls.seek_serial.load(Ordering::SeqCst);
         // 暂停期间执行了 seek：标记需要解码并送显一帧目标画面后继续保持暂停
         let mut paused_seek_preview_pending = false;
@@ -435,7 +432,6 @@ fn decode_loop(
                     seeking_flush_needed = true;
                     first_pts = None;
                     start_instant = None;
-                    aligned_once = false;
                     seek_drop_until_us = if target_us > 0 { Some(target_us) } else { None };
                     controls.last_pts_us.store(target_us, Ordering::Relaxed);
                     last_seek_serial = controls.seek_serial.load(Ordering::SeqCst);
@@ -600,7 +596,6 @@ fn decode_loop(
                             .filter(|&p| p > 0);
 
                         if let Some(audio_pos) = audio_pos_opt {
-                            aligned_once = true;
                             let diff_us = pts_us - audio_pos;
                             avsync_tick += 1;
                             if avsync_tick % 60 == 0 {

@@ -78,8 +78,23 @@ pub fn log_public(msg: &str) {
 }
 
 fn append_log_file(line: &str) {
-    use std::io::Write;
+    use std::io::{Read, Seek, SeekFrom, Write};
     let log_path = std::path::PathBuf::from("/data/data/com.bli.rs/cache/bli.log");
+    // 防止日志无限增长占满手机存储：超过 512KB 时保留后 256KB 并覆写
+    if let Ok(meta) = std::fs::metadata(&log_path) {
+        if meta.len() > 512 * 1024 {
+            if let Ok(mut f) = std::fs::OpenOptions::new().read(true).write(true).open(&log_path) {
+                let mut tail = Vec::new();
+                if f.seek(SeekFrom::End(-256 * 1024)).is_ok() {
+                    let _ = f.read_to_end(&mut tail);
+                    if f.seek(SeekFrom::Start(0)).is_ok() {
+                        let _ = f.write_all(&tail);
+                        let _ = f.set_len(tail.len() as u64);
+                    }
+                }
+            }
+        }
+    }
     if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&log_path) {
         let _ = writeln!(f, "{line}");
     }

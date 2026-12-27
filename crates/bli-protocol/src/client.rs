@@ -998,13 +998,6 @@ fn gen_buvid3() -> String {
     )
 }
 
-fn utc_day() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| (d.as_secs() / 86400) as i64)
-        .unwrap_or(0)
-}
-
 fn file_stem(url: &str) -> &str {
     let last = url.rsplit('/').next().unwrap_or(url);
     match last.rfind('.') {

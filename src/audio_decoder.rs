@@ -42,10 +42,11 @@ impl AudioDecoder {
         let seek = Arc::new(AtomicI64::new(-1));
         let seek_for_thread = seek.clone();
         let out_for_thread = output.clone();
+        let buffer_for_thread = buffer.clone();
 
         let handle = std::thread::spawn(move || {
             if let Err(e) = decode_loop(
-                buffer,
+                buffer_for_thread,
                 out_for_thread,
                 &stop_for_thread,
                 read_stop_for_thread,
@@ -281,7 +282,6 @@ fn decode_loop(
                     }
                     input_done = false;
                     audio_ended = false;
-                    first_pts = None;
                     last_target_us = want_seek;
                     // 只有当 seek 目标确实远离末尾时才要求丢弃旧帧（重播 seek 0 也丢弃到 0 即可）
                     seek_drop_until_us = if want_seek > 0 { Some(want_seek) } else { None };
@@ -406,7 +406,7 @@ fn decode_loop(
                     }
                 }
                 Ok(DequeuedOutputBufferInfoResult::OutputFormatChanged) => {
-                    let mut new_fmt = codec.output_format();
+                    let new_fmt = codec.output_format();
                     let new_sr = new_fmt.i32("sample-rate").unwrap_or(0);
                     let new_ch = new_fmt.i32("channel-count").unwrap_or(0);
                     crate::mxprobe::log_public(&format!(

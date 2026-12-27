@@ -171,9 +171,11 @@ static SEEN_BVIDS: std::sync::Mutex<Option<HashSet<String>>> = std::sync::Mutex:
 static FEED_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 /// 有在飞请求时下拉刷新置 true，当前请求结束后自动补发一次刷新
 static PENDING_REFRESH: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-/// 当前屏幕是否还是「未经用户滚动交互的初始缓存」，用于决定静默刷新能否替换它
+// 当前屏幕是否还是「未经用户滚动交互的初始缓存」，用于决定静默刷新能否替换它
 thread_local! {
     static CACHE_PRISTINE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// 当前会话已经拿到过封面位图的 bvid（避免重建列表时重复下载已有封面的图）
+    static LOADED_COVER_IDS: std::cell::RefCell<HashSet<String>> = const { std::cell::RefCell::new(HashSet::new()) };
 }
 
 use std::sync::atomic::Ordering;
@@ -578,22 +580,25 @@ fn spawn_page_request(weak: slint::Weak<AppWindow>, mode: Mode, quiet: bool) {
                     }
                     let _ = had_rows;
 
-                    // 只为**最终实际写入列表**里的卡片收集封面（不再给被丢弃的 fresh 白下封面）
+                    // 只为列表中尚未加载过封面的卡片收集下载任务（避免白下和闪灰）
                     let mut seen_cover_ids: HashSet<String> = HashSet::new();
-                    let covers: Vec<(String, String)> = all
-                        .iter()
-                        .flat_map(|r| {
-                            let mut v = Vec::new();
-                            if r.left.cover.width() == 0 {
-                                v.push((r.left.id.to_string(), r.left.cover_url.to_string()));
-                            }
-                            if r.has_right && (r.right.cover.width() == 0) {
-                                v.push((r.right.id.to_string(), r.right.cover_url.to_string()));
-                            }
-                            v
-                        })
-                        .filter(|(id, url)| !id.is_empty() && !url.is_empty() && seen_cover_ids.insert(id.clone()))
-                        .collect();
+                    let covers: Vec<(String, String)> = LOADED_COVER_IDS.with(|ids| {
+                        let loaded = ids.borrow();
+                        all.iter()
+                            .flat_map(|r| {
+                                let mut v = vec![(r.left.id.to_string(), r.left.cover_url.to_string())];
+                                if r.has_right {
+                                    v.push((r.right.id.to_string(), r.right.cover_url.to_string()));
+                                }
+                                v
+                            })
+                            .filter(|(id, url)| {
+                                !id.is_empty() && !url.is_empty()
+                                    && !loaded.contains(id)
+                                    && seen_cover_ids.insert(id.clone())
+                            })
+                            .collect()
+                    });
 
                     // 写盘要用，先拷一份扁平列表再 move
                     let cache_snapshot: Vec<bli_protocol::recommend::VideoItem> = all
@@ -612,10 +617,10 @@ fn spawn_page_request(weak: slint::Weak<AppWindow>, mode: Mode, quiet: bool) {
                         for row in all.iter_mut() {
                             for i in 0..old_m.row_count() {
                                 if let Some(orow) = old_m.row_data(i) {
-                                    if row.left.id == orow.left.id && row.left.cover.width() == 0 {
+                                    if row.left.id == orow.left.id {
                                         row.left.cover = orow.left.cover.clone();
                                     }
-                                    if row.has_right && orow.has_right && row.right.id == orow.right.id && row.right.cover.width() == 0 {
+                                    if row.has_right && orow.has_right && row.right.id == orow.right.id {
                                         row.right.cover = orow.right.cover.clone();
                                     }
                                 }
@@ -774,6 +779,9 @@ fn fill_cover(model: &Rc<VecModel<VideoRowPair>>, bvid: &str, img: Image) {
 
         if changed {
             model.set_row_data(i, pair);
+            LOADED_COVER_IDS.with(|ids| {
+                ids.borrow_mut().insert(bvid.to_string());
+            });
             return;
         }
     }
