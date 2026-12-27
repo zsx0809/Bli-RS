@@ -1,0 +1,1460 @@
+// ==============================================================================
+// 搜索页 (Search View)
+//
+// 布局自上而下：
+//   1. 顶栏：返回箭头 + 圆角搜索框（可清除文字）+ 「搜索」按钮（safe_top 安全区）
+//   2. Tab 切换胶囊（视频 / UP 主）—— 仅在结果态显示
+//   3. 内容区：
+//      - 未提交结果：
+//        a) 输入框非空 → 联想词列表（图标 + 词）
+//        b) 输入框为空 → 搜索历史（可清空）+ 猜你想搜（标签流式排布）+ 热搜榜
+//      - 已提交结果（search_submitted != ""）：
+//        a) 视频 Tab：排序胶囊条 + 筛选胶囊条（时长 / 分区下拉条）+ 双列视频网格
+//        b) UP 主 Tab：UP 主卡片列表（头像 / 等级 / 粉丝 / 认证 / 代表投稿直达）
+//
+// 手势原则（与全项目一致）：
+//   · 所有按钮与卡片一律用 GestureArea（区分 tap 与 pan，绝不误触）。
+//   · 滚动列表用一个底层纵向 GestureArea 驱动 content_layer.y（与 RecommendView 相同）。
+//   · 左边缘保留侧滑返回，交回外层处理（搜索页自己的 back 回调）。
+//   · 键盘由 AndroidManifest 的 adjustResize 顶起；输入框固定在顶部，
+//     永远位于键盘上方，无需手动计算 IME 高度。
+// ==============================================================================
+
+import { Theme, Spacing, VideoItemData, VideoRowPair, SearchUserCardData } from "../theme.slint";
+import { VideoCard } from "../components/video_card.slint";
+import { IconBack, IconSearch, IconClose, IconTrash, IconFire, IconHistory, IconPlay, IconDanmaku, IconChevronDown, IconChevronUp } from "../components/icons.slint";
+import { GestureArea, PanAxis } from "../gesture.slint";
+
+/// 通用圆角文字胶囊按钮
+component Chip inherits Rectangle {
+    in property <string> text;
+    in property <bool> active: false;
+    in property <bool> accent: false;
+    callback clicked();
+    callback pan_started(PanAxis);
+    callback pan_moved(length, length);
+    callback pan_finished(length, length, length, length);
+    callback pan_cancelled();
+
+    height: 32px;
+    preferred-width: label.preferred-width + 24px;
+    min-width: label.preferred-width + 24px;
+    border-radius: Theme.radius_full;
+    background: root.active
+        ? Theme.primary
+        : (root.accent ? Theme.primary_container : Theme.surface_container);
+    border-width: 1px;
+    border-color: root.active ? Theme.primary : Theme.outline_variant;
+
+    label := Text {
+        text: root.text;
+        color: root.active ? Theme.on_primary : (root.accent ? Theme.on_primary_container : Theme.on_surface_variant);
+        font-size: 12px;
+        font-weight: root.active ? 600 : 400;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+
+    touch := GestureArea {
+        horizontal_enabled: false;
+        vertical_enabled: true;
+        tap(x, y) => { root.clicked(); }
+        pan_started(axis) => { root.pan_started(axis); }
+        pan_moved(dx, dy) => { root.pan_moved(dx, dy); }
+        pan_finished(dx, dy, vx, vy) => { root.pan_finished(dx, dy, vx, vy); }
+        pan_cancelled => { root.pan_cancelled(); }
+    }
+}
+
+/// UP 主搜索结果卡片
+component UserCard inherits Rectangle {
+    in property <SearchUserCardData> user;
+    callback play_rep(string);
+    callback search_user_videos(string);
+    callback pan_started(PanAxis);
+    callback pan_moved(length, length);
+    callback pan_finished(length, length, length, length);
+    callback pan_cancelled();
+
+    height: root.user.rep_bvid != "" ? 146px : 108px;
+    background: Theme.surface;
+    border-radius: Theme.radius_md;
+    border-width: 1px;
+    border-color: Theme.outline_variant;
+    clip: true;
+
+    // 卡片空白区的手势兜底：先把 pan 往上传给外层滚动，tap 不做事
+    GestureArea {
+        width: 100%;
+        height: 100%;
+        horizontal_enabled: false;
+        vertical_enabled: true;
+        tap(x, y) => { }
+        pan_started(axis) => { root.pan_started(axis); }
+        pan_moved(dx, dy) => { root.pan_moved(dx, dy); }
+        pan_finished(dx, dy, vx, vy) => { root.pan_finished(dx, dy, vx, vy); }
+        pan_cancelled => { root.pan_cancelled(); }
+    }
+
+    // 头像（圆形裁切：底层圆角同色遮挡四角，稳妥无圆角裁剪依赖）
+    Rectangle {
+        x: 14px;
+        y: 14px;
+        width: 56px;
+        height: 56px;
+        border-radius: 28px;
+        background: Theme.surface_variant;
+        clip: true;
+
+        Image {
+            source: root.user.face;
+            width: 100%;
+            height: 100%;
+            image-fit: cover;
+        }
+        if root.user.face.width == 0 : Text {
+            text: root.user.uname == "" ? "U" : "UP";
+            color: Theme.outline;
+            font-size: 12px;
+            font-weight: 700;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+        }
+    }
+
+    // 昵称 + 等级标
+    Text {
+        x: 82px;
+        y: 14px;
+        width: parent.width - 160px;
+        height: 22px;
+        text: root.user.uname;
+        color: Theme.on_surface;
+        font-size: 15px;
+        font-weight: 700;
+        vertical-alignment: center;
+        overflow: elide;
+    }
+
+    Rectangle {
+        x: parent.width - 66px;
+        y: 17px;
+        width: 52px;
+        height: 18px;
+        border-radius: 4px;
+        background: Theme.primary_container;
+        Text {
+            text: root.user.level_text;
+            color: Theme.on_primary_container;
+            font-size: 10px;
+            font-weight: 600;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+        }
+    }
+
+    // 粉丝数 / 投稿数 / 直播中
+    HorizontalLayout {
+        x: 82px;
+        y: 38px;
+        width: parent.width - 96px;
+        height: 16px;
+        spacing: 10px;
+        alignment: start;
+
+        Text {
+            text: root.user.fans_text;
+            color: Theme.on_surface_variant;
+            font-size: 11px;
+            vertical-alignment: center;
+        }
+        Text {
+            text: root.user.videos_text;
+            color: Theme.on_surface_variant;
+            font-size: 11px;
+            vertical-alignment: center;
+        }
+        if root.user.is_live : Text {
+            text: "直播中";
+            color: Theme.bili_pink;
+            font-size: 11px;
+            font-weight: 600;
+            vertical-alignment: center;
+        }
+    }
+
+    // 认证或签名（单行省略）
+    Text {
+        x: 82px;
+        y: 56px;
+        width: parent.width - 160px;
+        height: 14px;
+        text: root.user.verify_desc != "" ? root.user.verify_desc : root.user.sign;
+        color: Theme.outline;
+        font-size: 10px;
+        vertical-alignment: center;
+        overflow: elide;
+    }
+
+    // 底部操作行：搜 TA 的视频 / 播放代表投稿
+    Rectangle {
+        x: 0px;
+        y: 84px;
+        width: parent.width;
+        height: parent.height - 84px;
+        background: transparent;
+
+        // 按钮 1：搜 TA 的视频
+        Rectangle {
+            x: 14px;
+            y: 10px;
+            width: 98px;
+            height: 34px;
+            border-radius: Theme.radius_full;
+            background: Theme.surface_container;
+            border-width: 1px;
+            border-color: Theme.outline_variant;
+
+            Text {
+                text: "搜 TA 的视频";
+                color: Theme.on_surface;
+                font-size: 12px;
+                font-weight: 500;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
+            GestureArea {
+                horizontal_enabled: false;
+                vertical_enabled: true;
+                tap(x, y) => { root.search_user_videos(root.user.uname); }
+                pan_started(axis) => { root.pan_started(axis); }
+                pan_moved(dx, dy) => { root.pan_moved(dx, dy); }
+                pan_finished(dx, dy, vx, vy) => { root.pan_finished(dx, dy, vx, vy); }
+                pan_cancelled => { root.pan_cancelled(); }
+            }
+        }
+
+        // 按钮 2：代表投稿直链播放
+        if root.user.rep_bvid != "" : Rectangle {
+            x: 124px;
+            y: 10px;
+            width: parent.width - 138px;
+            height: 34px;
+            border-radius: Theme.radius_full;
+            background: Theme.primary_container;
+
+            HorizontalLayout {
+                padding-left: 12px;
+                padding-right: 12px;
+                spacing: 6px;
+                alignment: start;
+                IconPlay {
+                    size: 13px;
+                    tint: Theme.on_primary_container;
+                    y: 10px;
+                }
+                Text {
+                    text: root.user.rep_title;
+                    color: Theme.on_primary_container;
+                    font-size: 12px;
+                    vertical-alignment: center;
+                    overflow: elide;
+                    horizontal-stretch: 1;
+                }
+            }
+            GestureArea {
+                horizontal_enabled: false;
+                vertical_enabled: true;
+                tap(x, y) => { root.play_rep(root.user.rep_bvid); }
+                pan_started(axis) => { root.pan_started(axis); }
+                pan_moved(dx, dy) => { root.pan_moved(dx, dy); }
+                pan_finished(dx, dy, vx, vy) => { root.pan_finished(dx, dy, vx, vy); }
+                pan_cancelled => { root.pan_cancelled(); }
+            }
+        }
+    }
+}
+
+export component SearchView inherits Rectangle {
+    in property <length> safe_top: 0px;
+    in property <length> safe_bottom: 0px;
+
+    // 输入与提交状态
+    in-out property <string> search_text: "";
+    in property <string> search_submitted: "";
+    in property <string> search_default_keyword: "";
+
+    // 列表数据
+    in property <[string]> search_history: [];
+    in property <[string]> search_hot: [];
+    in property <[string]> search_recommend: [];
+    in property <[string]> search_suggests: [];
+    in property <bool> search_suggest_loading: false;
+
+    // 结果 Tab 与筛选
+    in property <int> search_tab: 0;       // 0 视频, 1 UP主
+    in property <int> search_order: 0;     // 0综合 1播放 2最新 3弹幕 4收藏
+    in property <int> search_duration: 0;  // 0全部 1<10分 2 10-30分 3 30-60分 4 >60分
+    in property <int> search_tids: 0;
+
+    // 结果状态：0 空闲, 1 加载中, 2 已加载, 3 错误
+    in property <int> search_state: 0;
+    in property <string> search_error: "";
+    in property <int> search_result_count: 0;
+    in property <bool> search_has_more: true;
+    in property <bool> search_loading_more: false;
+    in property <string> search_more_error: "";
+
+    in property <[VideoRowPair]> search_video_rows: [];
+    in property <[SearchUserCardData]> search_user_items: [];
+
+    // 由 Rust 侧递增以触发聚焦 / 取消聚焦
+    in property <int> focus_tick: 0;
+    in property <int> unfocus_tick: 0;
+
+    // 回调 → Rust
+    callback back_requested();
+    callback text_edited(string);
+    callback submit_keyword(string, int);   // (关键词, tab: -1 保持当前, 0 视频, 1 UP主)
+    callback tab_changed(int);
+    callback filter_changed(int, int, int); // (order, duration, tids; -1 不变)
+    callback load_more();
+    callback clear_history();
+    callback remove_history_item(string);
+    callback play_video(string);
+    callback swipe_back();                  // 左边缘右滑返回
+    callback focus_restored();              // 收键盘后把焦点交还外层 key_handler
+    callback input_focus_changed(bool);
+
+    background: Theme.background;
+    clip: true;
+
+    property <bool> is_result_mode: root.search_submitted != "";
+    // 联想态：输入框有未提交内容，且（尚未提交过搜索 或 正在聚焦修改文本）
+    property <bool> show_suggest: root.search_text != "" && (root.search_text != root.search_submitted || (!root.is_result_mode && root.input_focused));
+
+
+    // 聚焦 / 取消聚焦监听
+    changed focus_tick => {
+        input.focus();
+    }
+    changed input_focused => {
+        root.input_focus_changed(self.input_focused);
+    }
+    changed unfocus_tick => {
+        input.clear-focus();
+        root.focus_restored();
+    }
+
+    function pan_begin(axis: PanAxis) {
+        root.active_axis = axis;
+        root.drag_base = root.scroll_y;
+        root.flinging = false;
+        root.fling_vel = 0px;
+        fling_timer.stop();
+    }
+
+    function pan_move(dy: length) {
+        if (root.active_axis == PanAxis.Vertical) {
+            let next = root.drag_base - dy;
+            if (next < 0px) {
+                root.scroll_y = next * 0.25;
+            } else {
+                root.scroll_y = Math.max(0px, Math.min(root.max_scroll, next));
+            }
+        }
+    }
+
+    function pan_end(vy: length) {
+        if (root.active_axis == PanAxis.Vertical) {
+            if (root.scroll_y < 0px) { root.scroll_y = 0px; }
+            let v = -vy;
+            if (Math.abs(v / 1px) > 1.2) {
+                root.fling_vel = Math.max(-75px, Math.min(75px, v * 1.6));
+                root.flinging = true;
+                fling_timer.start();
+            }
+        }
+        root.active_axis = PanAxis.None;
+    }
+
+    function do_submit(kw: string, tab: int) {
+        let clean = kw;
+        root.submit_keyword(clean, tab);
+        // 点标签/联想后立刻显示该关键词，避免等待期间输入框还留着旧字
+        root.search_text = kw;
+    }
+
+    // ------------------------------------------------------------------
+    // 顶部固定区
+    // ------------------------------------------------------------------
+    Rectangle {
+        x: 0px;
+        y: 0px;
+        width: parent.width;
+        height: root.safe_top + 54px + (root.is_result_mode ? 46px : 0px);
+        background: Theme.surface_container;
+        z: 20;
+
+        // 状态栏安全区
+        Rectangle {
+            x: 0px;
+            y: 0px;
+            width: parent.width;
+            height: root.safe_top;
+            background: transparent;
+        }
+
+        // 第一行：返回 + 搜索框 + 搜索按钮
+        Rectangle {
+            x: 0px;
+            y: root.safe_top;
+            width: parent.width;
+            height: 54px;
+            background: transparent;
+
+            // 返回
+            Rectangle {
+                x: 8px;
+                y: 7px;
+                width: 40px;
+                height: 40px;
+                border-radius: Theme.radius_full;
+                background: back_t.pressed ? Theme.surface_variant : transparent;
+
+                IconBack {
+                    x: 8px;
+                    y: 8px;
+                    size: 24px;
+                    tint: Theme.on_surface;
+                }
+                back_t := GestureArea {
+                    vertical_enabled: true;
+                    tap(x, y) => { root.back_requested(); }
+                }
+            }
+
+            // 搜索输入框胶囊
+            Rectangle {
+                x: 52px;
+                y: 9px;
+                width: parent.width - 52px - 58px - 10px;
+                height: 36px;
+                border-radius: Theme.radius_full;
+                background: Theme.search_bg;
+                border-width: input.has-focus ? 1.5px : 1px;
+                border-color: input.has-focus ? Theme.primary : Theme.outline_variant;
+
+                IconSearch {
+                    x: 12px;
+                    y: 9px;
+                    size: 18px;
+                    tint: input.has-focus ? Theme.primary : Theme.on_surface_variant;
+                }
+
+                // 占位词（B 站默认搜索词，没有则用通用提示）
+                if root.search_text == "" && !input.has-focus : Text {
+                    x: 38px;
+                    y: 0px;
+                    width: parent.width - 72px;
+                    height: parent.height;
+                    text: root.search_default_keyword != "" ? root.search_default_keyword : "搜索视频、UP 主";
+                    color: Theme.outline;
+                    font-size: 13px;
+                    vertical-alignment: center;
+                    overflow: elide;
+                }
+
+                input := TextInput {
+                    x: 38px;
+                    y: 0px;
+                    width: parent.width - 76px;
+                    height: parent.height;
+                    text <=> root.search_text;
+                    color: Theme.on_surface;
+                    font-size: 14px;
+                    single-line: true;
+                    vertical-alignment: center;
+                    selection-background-color: Theme.primary.transparentize(60%);
+                    selection-foreground-color: Theme.on_surface;
+
+                    edited => {
+                        root.text_edited(self.text);
+                    }
+                    accepted => {
+                        let kw = self.text;
+                        if (kw != "") {
+                            // 若输入框为空但 placeholder 有默认词，回车用默认词由下方兜底；
+                            // 这里非空直接搜索当前 tab（-1 表示沿用 Rust 侧当前 tab）
+                            root.do_submit(kw, -1);
+                        }
+                    }
+                }
+
+                // 占位词在聚焦且未输入时也显示（方便看到默认搜索词）
+                if root.search_text == "" && input.has-focus : Text {
+                    x: 38px;
+                    y: 0px;
+                    width: parent.width - 72px;
+                    height: parent.height;
+                    text: root.search_default_keyword != "" ? "试试搜索：" + root.search_default_keyword : "搜索视频、UP 主";
+                    color: Theme.outline.transparentize(30%);
+                    font-size: 12px;
+                    vertical-alignment: center;
+                    overflow: elide;
+                }
+
+                // 清除按钮（有内容时显示）
+                if root.search_text != "" : Rectangle {
+                    x: parent.width - 32px;
+                    y: 4px;
+                    width: 28px;
+                    height: 28px;
+                    border-radius: 14px;
+                    IconClose {
+                        x: 7px;
+                        y: 7px;
+                        size: 14px;
+                        tint: Theme.outline;
+                    }
+                    GestureArea {
+                        vertical_enabled: true;
+                        tap(x, y) => {
+                            root.search_text = "";
+                            root.text_edited("");
+                            input.focus();
+                        }
+                    }
+                }
+            }
+
+            // 「搜索」按钮（输入为空且默认词非空时，点搜索 = 搜默认词，对齐官方 App）
+            Rectangle {
+                x: parent.width - 58px;
+                y: 7px;
+                width: 50px;
+                height: 40px;
+                border-radius: Theme.radius_sm;
+                background: Theme.primary;
+
+                Text {
+                    text: "搜索";
+                    color: Theme.on_primary;
+                    font-size: 13px;
+                    font-weight: 600;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+                GestureArea {
+                    vertical_enabled: true;
+                    tap(x, y) => {
+                        if (root.search_text != "") {
+                            root.do_submit(root.search_text, -1);
+                        } else if (root.search_default_keyword != "") {
+                            root.do_submit(root.search_default_keyword, -1);
+                        }
+                    }
+                }
+            }
+        }
+
+        // 第二行：视频 / UP 主 切换胶囊（仅结果态显示）
+        if root.is_result_mode : Rectangle {
+            x: (parent.width - 216px) * 0.5;
+            y: root.safe_top + 54px + 4px;
+            width: 216px;
+            height: 38px;
+            border-radius: Theme.radius_full;
+            background: Theme.surface_container;
+            border-width: 1px;
+            border-color: Theme.outline;
+
+            HorizontalLayout {
+                spacing: 2px;
+                padding: 3px;
+
+                Rectangle {
+                    border-radius: Theme.radius_full;
+                    background: root.search_tab == 0 ? Theme.primary : transparent;
+                    Text {
+                        text: "视频";
+                        color: root.search_tab == 0 ? Theme.on_primary : Theme.on_surface;
+                        font-size: 13px;
+                        font-weight: root.search_tab == 0 ? 700 : 500;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+                    GestureArea {
+                        tap(x, y) => { root.tab_changed(0); }
+                    }
+                }
+                Rectangle {
+                    border-radius: Theme.radius_full;
+                    background: root.search_tab == 1 ? Theme.primary : transparent;
+                    Text {
+                        text: "UP 主";
+                        color: root.search_tab == 1 ? Theme.on_primary : Theme.on_surface;
+                        font-size: 13px;
+                        font-weight: root.search_tab == 1 ? 700 : 500;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+                    GestureArea {
+                        tap(x, y) => { root.tab_changed(1); }
+                    }
+                }
+            }
+        }
+
+        // 底部分割线
+        Rectangle {
+            x: 0px;
+            y: parent.height - 1px;
+            width: parent.width;
+            height: 1px;
+            background: Theme.outline_variant;
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // 内容滚动区（手势滚动，与 RecommendView 同构）
+    // ------------------------------------------------------------------
+    property <length> body_top: root.safe_top + 55px + (root.is_result_mode ? 46px : 0px);
+
+    out property <bool> input_focused: input.has-focus;
+    out property <length> content_h: content_col.preferred-height + 24px;
+    out property <length> max_scroll: Math.max(0px, root.content_h - content_area.height);
+
+    in-out property <length> scroll_y: 0px;
+    property <length> drag_base: 0px;
+    property <PanAxis> active_axis: PanAxis.None;
+    property <length> fling_vel: 0px;
+    property <bool> flinging: false;
+    property <bool> more_requested: false;
+
+    // 切 Tab / 重新搜索 / 清空时重置滚动位置与触底节流
+    changed search_submitted => {
+        root.scroll_y = 0px;
+        root.more_requested = false;
+        root.flinging = false;
+        root.fling_vel = 0px;
+    }
+    changed search_tab => {
+        root.scroll_y = 0px;
+        root.more_requested = false;
+        root.flinging = false;
+        root.fling_vel = 0px;
+    }
+    changed search_order => {
+        root.scroll_y = 0px;
+        root.more_requested = false;
+    }
+    changed search_duration => {
+        root.scroll_y = 0px;
+        root.more_requested = false;
+    }
+    changed search_tids => {
+        root.scroll_y = 0px;
+        root.more_requested = false;
+    }
+
+    // 触底加载更多（与 RecommendView 同策略）
+    changed scroll_y => {
+        let near_bottom = root.max_scroll > 0px
+            && root.scroll_y > root.max_scroll - content_area.height;
+        if (!near_bottom) {
+            root.more_requested = false;
+        } else if (!root.more_requested && root.is_result_mode && root.search_has_more
+                   && !root.search_loading_more && root.search_more_error == "") {
+            root.more_requested = true;
+            root.load_more();
+        }
+    }
+
+    content_area := Rectangle {
+        x: 0px;
+        y: root.body_top;
+        width: parent.width;
+        height: Math.max(0px, root.height - root.body_top - root.safe_bottom);
+        clip: true;
+        background: Theme.background;
+
+        // 底层纵向手势（先声明 = 下层，卡片/按钮在上层优先响应 tap）
+        GestureArea {
+            width: 100%;
+            height: 100%;
+
+            horizontal_enabled: false;
+            vertical_enabled: true;
+            pan_started(axis) => { root.pan_begin(axis); }
+            pan_moved(dx, dy) => { root.pan_move(dy); }
+            pan_finished(dx, dy, vx, vy) => { root.pan_end(vy); }
+            pan_cancelled => { root.active_axis = PanAxis.None; root.flinging = false; }
+        }
+
+        fling_timer := Timer {
+            interval: 8ms;
+            running: false;
+            triggered => {
+                if (Math.abs(root.fling_vel) < 0.4px) {
+                    root.fling_vel = 0px;
+                    root.flinging = false;
+                    self.running = false;
+                    return;
+                }
+                let next = root.scroll_y + root.fling_vel;
+                if (next <= 0px || next >= root.max_scroll) {
+                    root.scroll_y = Math.max(0px, Math.min(root.max_scroll, next));
+                    root.fling_vel = 0px;
+                    root.flinging = false;
+                    self.running = false;
+                    return;
+                }
+                root.scroll_y = next;
+                root.fling_vel = root.fling_vel * 0.965;
+            }
+        }
+
+        content_layer := Rectangle {
+            width: parent.width;
+            y: -root.scroll_y;
+            animate y {
+                duration: (root.active_axis == PanAxis.None && !root.flinging) ? 200ms : 0ms;
+                easing: ease-out;
+            }
+
+            content_col := VerticalLayout {
+                width: parent.width;
+                padding-top: 12px;
+                padding-bottom: 24px;
+                spacing: 10px;
+                alignment: start;
+
+                // ==============================================================
+                // A. 发现态 / 联想态（尚未提交搜索结果）
+                // ==============================================================
+                if !root.is_result_mode || root.show_suggest || root.search_text == "" : VerticalLayout {
+                    width: parent.width;
+                    spacing: 14px;
+                    padding-left: Spacing.page_margin;
+                    padding-right: Spacing.page_margin;
+                    alignment: start;
+
+                    // ---------- 联想词列表（输入框有字时显示） ----------
+                    if root.show_suggest : VerticalLayout {
+                        spacing: 2px;
+                        alignment: start;
+
+                        // 置顶一条：直接搜索当前输入
+                        Rectangle {
+                            height: 44px;
+                            background: transparent;
+                            HorizontalLayout {
+                                spacing: 10px;
+                                alignment: start;
+                                IconSearch { size: 16px; tint: Theme.primary; y: 14px; }
+                                Text {
+                                    text: "搜索「" + root.search_text + "」";
+                                    color: Theme.primary;
+                                    font-size: 14px;
+                                    font-weight: 600;
+                                    vertical-alignment: center;
+                                }
+                            }
+                            GestureArea {
+                                vertical_enabled: true;
+                                tap(x, y) => { root.do_submit(root.search_text, -1); }
+                            }
+                        }
+
+                        for item in root.search_suggests : Rectangle {
+                            height: 44px;
+                            background: transparent;
+                            HorizontalLayout {
+                                spacing: 10px;
+                                alignment: start;
+                                IconSearch { size: 15px; tint: Theme.outline; y: 14px; }
+                                Text {
+                                    text: item;
+                                    color: Theme.on_surface;
+                                    font-size: 14px;
+                                    vertical-alignment: center;
+                                    overflow: elide;
+                                    horizontal-stretch: 1;
+                                }
+                            }
+                            Rectangle {
+                                y: parent.height - 1px;
+                                height: 1px;
+                                width: parent.width;
+                                background: Theme.outline_variant;
+                            }
+                            GestureArea {
+                                horizontal_enabled: false;
+                                vertical_enabled: true;
+                                tap(x, y) => { root.do_submit(item, 0); }
+                                pan_started(axis) => { root.pan_begin(axis); }
+                                pan_moved(dx, dy) => { root.pan_move(dy); }
+                                pan_finished(dx, dy, vx, vy) => { root.pan_end(vy); }
+                                pan_cancelled => { root.active_axis = PanAxis.None; }
+                            }
+                        }
+
+                        if root.search_suggests.length == 0 : Rectangle {
+                            height: 36px;
+                            Text {
+                                text: root.search_suggest_loading ? "正在联想…" : "无联想词，点上方「搜索」直接搜";
+                                color: Theme.outline;
+                                font-size: 12px;
+                                vertical-alignment: center;
+                            }
+                        }
+                    }
+
+                    // ---------- 默认发现页（输入框为空） ----------
+                    if root.search_text == "" : VerticalLayout {
+                        spacing: 18px;
+                        alignment: start;
+
+                        // 搜索历史
+                        if root.search_history.length > 0 : VerticalLayout {
+                            spacing: 10px;
+                            alignment: start;
+
+                            Rectangle {
+                                height: 26px;
+                                background: transparent;
+                                Text {
+                                    x: 0px;
+                                    y: 2px;
+                                    text: "搜索历史";
+                                    color: Theme.on_surface;
+                                    font-size: 15px;
+                                    font-weight: 700;
+                                }
+                                // 清空按钮
+                                Rectangle {
+                                    x: parent.width - 60px;
+                                    y: 1px;
+                                    width: 60px;
+                                    height: 24px;
+                                    background: transparent;
+                                    HorizontalLayout {
+                                        alignment: end;
+                                        spacing: 4px;
+                                        IconTrash { size: 15px; tint: Theme.outline; y: 4px; }
+                                        Text {
+                                            text: "清空";
+                                            color: Theme.outline;
+                                            font-size: 12px;
+                                            vertical-alignment: center;
+                                        }
+                                    }
+                                    GestureArea {
+                                        vertical_enabled: true;
+                                        tap(x, y) => { root.clear_history(); }
+                                    }
+                                }
+                            }
+
+                            FlexboxLayout {
+                                spacing: 8px;
+                                alignment: start;
+                                cross-axis-alignment: start;
+                                for item in root.search_history : Rectangle {
+                                    preferred-width: Math.min(hist_label.preferred-width + 24px, 240px);
+                                    min-width: 44px;
+                                    max-width: 240px;
+                                    height: 34px;
+                                    horizontal-stretch: 0;
+                                    border-radius: Theme.radius_full;
+                                    background: Theme.surface_container;
+                                    border-width: 1px;
+                                    border-color: Theme.outline_variant;
+                                    clip: true;
+
+                                    hist_label := Text {
+                                        x: 12px;
+                                        height: 100%;
+                                        text: item;
+                                        color: Theme.on_surface_variant;
+                                        font-size: 12px;
+                                        vertical-alignment: center;
+                                    }
+
+                                    // 点击搜索该词；长按删除这一条历史；上下滑冒泡给列表滚动
+                                    GestureArea {
+                                        horizontal_enabled: false;
+                                        vertical_enabled: true;
+                                        long_enabled: true;
+                                        tap(x, y) => { root.do_submit(item, -1); }
+                                        long_press(x, y) => { root.remove_history_item(item); }
+                                        pan_started(axis) => { root.pan_begin(axis); }
+                                        pan_moved(dx, dy) => { root.pan_move(dy); }
+                                        pan_finished(dx, dy, vx, vy) => { root.pan_end(vy); }
+                                        pan_cancelled => { root.active_axis = PanAxis.None; }
+                                    }
+                                }
+                            }
+                        }
+
+                        // 猜你想搜（搜索推荐词）
+                        if root.search_recommend.length > 0 : VerticalLayout {
+                            spacing: 10px;
+                            alignment: start;
+                            Text {
+                                text: "猜你想搜";
+                                color: Theme.on_surface;
+                                font-size: 15px;
+                                font-weight: 700;
+                            }
+                            FlexboxLayout {
+                                spacing: 8px;
+                                alignment: start;
+                                cross-axis-alignment: start;
+                                for item in root.search_recommend : Chip {
+                                    text: item;
+                                    accent: true;
+                                    clicked => { root.do_submit(item, -1); }
+                                                                    pan_started(axis) => { root.pan_begin(axis); }
+                                                                    pan_moved(dx, dy) => { root.pan_move(dy); }
+                                                                    pan_finished(dx, dy, vx, vy) => { root.pan_end(vy); }
+                                                                    pan_cancelled => { root.active_axis = PanAxis.None; }
+                                                                }
+                            }
+                        }
+
+                        // 热搜榜（双列排行，前三名强调色）
+                        if root.search_hot.length > 0 : VerticalLayout {
+                            spacing: 8px;
+                            alignment: start;
+
+                            HorizontalLayout {
+                                height: 26px;
+                                spacing: 6px;
+                                alignment: start;
+                                IconFire { size: 18px; tint: Theme.bili_pink; y: 4px; }
+                                Text {
+                                    text: "bilibili 热搜";
+                                    color: Theme.on_surface;
+                                    font-size: 15px;
+                                    font-weight: 700;
+                                    vertical-alignment: center;
+                                }
+                            }
+
+                            for item[idx] in root.search_hot : Rectangle {
+                                height: 36px;
+                                border-radius: Theme.radius_sm;
+                                background: item_t.pressed ? Theme.surface_container : transparent;
+
+                                HorizontalLayout {
+                                    padding-left: 8px;
+                                    padding-right: 8px;
+                                    spacing: 10px;
+                                    alignment: start;
+                                    Text {
+                                        width: 22px;
+                                        text: "\{idx + 1}";
+                                        color: idx < 3 ? Theme.bili_pink : Theme.outline;
+                                        font-size: 13px;
+                                        font-weight: 700;
+                                        vertical-alignment: center;
+                                    }
+                                    Text {
+                                        text: item;
+                                        color: idx < 3 ? Theme.on_surface : Theme.on_surface_variant;
+                                        font-size: 13px;
+                                        font-weight: idx < 3 ? 600 : 400;
+                                        vertical-alignment: center;
+                                        overflow: elide;
+                                        horizontal-stretch: 1;
+                                    }
+                                }
+                                item_t := GestureArea {
+                                    horizontal_enabled: false;
+                                    vertical_enabled: true;
+                                    tap(x, y) => { root.do_submit(item, -1); }
+                                    pan_started(axis) => { root.pan_begin(axis); }
+                                    pan_moved(dx, dy) => { root.pan_move(dy); }
+                                    pan_finished(dx, dy, vx, vy) => { root.pan_end(vy); }
+                                    pan_cancelled => { root.active_axis = PanAxis.None; }
+                                }
+                            }
+                        }
+
+                        if root.search_history.length == 0 && root.search_hot.length == 0 : Rectangle {
+                            height: 90px;
+                            Text {
+                                text: "输入关键词，探索视频与 UP 主";
+                                color: Theme.outline;
+                                font-size: 13px;
+                                horizontal-alignment: center;
+                                vertical-alignment: center;
+                            }
+                        }
+                    }
+                }
+
+                // ==============================================================
+                // B. 搜索结果态
+                // ==============================================================
+                if root.is_result_mode && root.search_text != "" && !root.show_suggest : VerticalLayout {
+                    width: parent.width;
+                    spacing: 8px;
+                    alignment: start;
+
+                    // ---- 视频 Tab 筛选栏 ----
+                    if root.search_tab == 0 : VerticalLayout {
+                        width: parent.width;
+                        spacing: 8px;
+                        alignment: start;
+                        padding-left: Spacing.page_margin;
+                        padding-right: Spacing.page_margin;
+
+                        // 排序行
+                        FlexboxLayout {
+                            spacing: 8px;
+                            alignment: start;
+                            cross-axis-alignment: center;
+                            horizontal-stretch: 0;
+                            Chip {
+                                text: "综合";
+                                active: root.search_order == 0;
+                                clicked => { root.filter_changed(0, -1, -1); }
+                                pan_started(axis) => { root.pan_begin(axis); }
+                                pan_moved(dx, dy) => { root.pan_move(dy); }
+                                pan_finished(dx, dy, vx, vy) => { root.pan_end(vy); }
+                                pan_cancelled => { root.active_axis = PanAxis.None; }
+                            }
+                            Chip {
+                                text: "播放最多";
+                                active: root.search_order == 1;
+                                clicked => { root.filter_changed(1, -1, -1); }
+                                pan_started(axis) => { root.pan_begin(axis); }
+                                pan_moved(dx, dy) => { root.pan_move(dy); }
+                                pan_finished(dx, dy, vx, vy) => { root.pan_end(vy); }
+                                pan_cancelled => { root.active_axis = PanAxis.None; }
+                            }
+                            Chip {
+                                text: "最新发布";
+                                active: root.search_order == 2;
+                                clicked => { root.filter_changed(2, -1, -1); }
+                                pan_started(axis) => { root.pan_begin(axis); }
+                                pan_moved(dx, dy) => { root.pan_move(dy); }
+                                pan_finished(dx, dy, vx, vy) => { root.pan_end(vy); }
+                                pan_cancelled => { root.active_axis = PanAxis.None; }
+                            }
+                            Chip {
+                                text: "弹幕最多";
+                                active: root.search_order == 3;
+                                clicked => { root.filter_changed(3, -1, -1); }
+                                pan_started(axis) => { root.pan_begin(axis); }
+                                pan_moved(dx, dy) => { root.pan_move(dy); }
+                                pan_finished(dx, dy, vx, vy) => { root.pan_end(vy); }
+                                pan_cancelled => { root.active_axis = PanAxis.None; }
+                            }
+                            Chip {
+                                text: "收藏最多";
+                                active: root.search_order == 4;
+                                clicked => { root.filter_changed(4, -1, -1); }
+                                pan_started(axis) => { root.pan_begin(axis); }
+                                pan_moved(dx, dy) => { root.pan_move(dy); }
+                                pan_finished(dx, dy, vx, vy) => { root.pan_end(vy); }
+                                pan_cancelled => { root.active_axis = PanAxis.None; }
+                            }
+                        }
+
+                        // 时长筛选行
+                        FlexboxLayout {
+                            spacing: 8px;
+                            alignment: start;
+                            cross-axis-alignment: center;
+                            horizontal-stretch: 0;
+                            Chip {
+                                text: "全部时长";
+                                active: root.search_duration == 0;
+                                clicked => { root.filter_changed(-1, 0, -1); }
+                                pan_started(axis) => { root.pan_begin(axis); }
+                                pan_moved(dx, dy) => { root.pan_move(dy); }
+                                pan_finished(dx, dy, vx, vy) => { root.pan_end(vy); }
+                                pan_cancelled => { root.active_axis = PanAxis.None; }
+                            }
+                            Chip {
+                                text: "10分钟内";
+                                active: root.search_duration == 1;
+                                clicked => { root.filter_changed(-1, 1, -1); }
+                                pan_started(axis) => { root.pan_begin(axis); }
+                                pan_moved(dx, dy) => { root.pan_move(dy); }
+                                pan_finished(dx, dy, vx, vy) => { root.pan_end(vy); }
+                                pan_cancelled => { root.active_axis = PanAxis.None; }
+                            }
+                            Chip {
+                                text: "10-30分";
+                                active: root.search_duration == 2;
+                                clicked => { root.filter_changed(-1, 2, -1); }
+                                pan_started(axis) => { root.pan_begin(axis); }
+                                pan_moved(dx, dy) => { root.pan_move(dy); }
+                                pan_finished(dx, dy, vx, vy) => { root.pan_end(vy); }
+                                pan_cancelled => { root.active_axis = PanAxis.None; }
+                            }
+                            Chip {
+                                text: "30-60分";
+                                active: root.search_duration == 3;
+                                clicked => { root.filter_changed(-1, 3, -1); }
+                                pan_started(axis) => { root.pan_begin(axis); }
+                                pan_moved(dx, dy) => { root.pan_move(dy); }
+                                pan_finished(dx, dy, vx, vy) => { root.pan_end(vy); }
+                                pan_cancelled => { root.active_axis = PanAxis.None; }
+                            }
+                            Chip {
+                                text: "60分以上";
+                                active: root.search_duration == 4;
+                                clicked => { root.filter_changed(-1, 4, -1); }
+                                pan_started(axis) => { root.pan_begin(axis); }
+                                pan_moved(dx, dy) => { root.pan_move(dy); }
+                                pan_finished(dx, dy, vx, vy) => { root.pan_end(vy); }
+                                pan_cancelled => { root.active_axis = PanAxis.None; }
+                            }
+                        }
+
+                        // 分区筛选（双行常用分区标签）
+                        VerticalLayout {
+                            width: 100%;
+                            spacing: 8px;
+                            alignment: start;
+                            FlexboxLayout {
+                                spacing: 8px;
+                                alignment: start;
+                                cross-axis-alignment: center;
+                                Chip { text: "全部分区"; active: root.search_tids == 0; clicked => { root.filter_changed(-1, -1, 0); }
+                                    pan_started(axis) => { root.pan_begin(axis); }
+                                    pan_moved(dx, dy) => { root.pan_move(dy); }
+                                    pan_finished(dx, dy, vx, vy) => { root.pan_end(vy); }
+                                    pan_cancelled => { root.active_axis = PanAxis.None; }
+                                }
+                                Chip { text: "动画"; active: root.search_tids == 1; clicked => { root.filter_changed(-1, -1, 1); }
+                                    pan_started(axis) => { root.pan_begin(axis); }
+                                    pan_moved(dx, dy) => { root.pan_move(dy); }
+                                    pan_finished(dx, dy, vx, vy) => { root.pan_end(vy); }
+                                    pan_cancelled => { root.active_axis = PanAxis.None; }
+                                }
+                                Chip { text: "番剧"; active: root.search_tids == 13; clicked => { root.filter_changed(-1, -1, 13); }
+                                    pan_started(axis) => { root.pan_begin(axis); }
+                                    pan_moved(dx, dy) => { root.pan_move(dy); }
+                                    pan_finished(dx, dy, vx, vy) => { root.pan_end(vy); }
+                                    pan_cancelled => { root.active_axis = PanAxis.None; }
+                                }
+                                Chip { text: "游戏"; active: root.search_tids == 4; clicked => { root.filter_changed(-1, -1, 4); }
+                                    pan_started(axis) => { root.pan_begin(axis); }
+                                    pan_moved(dx, dy) => { root.pan_move(dy); }
+                                    pan_finished(dx, dy, vx, vy) => { root.pan_end(vy); }
+                                    pan_cancelled => { root.active_axis = PanAxis.None; }
+                                }
+                                Chip { text: "音乐"; active: root.search_tids == 3; clicked => { root.filter_changed(-1, -1, 3); }
+                                    pan_started(axis) => { root.pan_begin(axis); }
+                                    pan_moved(dx, dy) => { root.pan_move(dy); }
+                                    pan_finished(dx, dy, vx, vy) => { root.pan_end(vy); }
+                                    pan_cancelled => { root.active_axis = PanAxis.None; }
+                                }
+                                Chip { text: "舞蹈"; active: root.search_tids == 129; clicked => { root.filter_changed(-1, -1, 129); }
+                                    pan_started(axis) => { root.pan_begin(axis); }
+                                    pan_moved(dx, dy) => { root.pan_move(dy); }
+                                    pan_finished(dx, dy, vx, vy) => { root.pan_end(vy); }
+                                    pan_cancelled => { root.active_axis = PanAxis.None; }
+                                }
+                            }
+                            FlexboxLayout {
+                                spacing: 8px;
+                                alignment: start;
+                                cross-axis-alignment: center;
+                                Chip { text: "知识"; active: root.search_tids == 36; clicked => { root.filter_changed(-1, -1, 36); }
+                                    pan_started(axis) => { root.pan_begin(axis); }
+                                    pan_moved(dx, dy) => { root.pan_move(dy); }
+                                    pan_finished(dx, dy, vx, vy) => { root.pan_end(vy); }
+                                    pan_cancelled => { root.active_axis = PanAxis.None; }
+                                }
+                                Chip { text: "科技"; active: root.search_tids == 188; clicked => { root.filter_changed(-1, -1, 188); }
+                                    pan_started(axis) => { root.pan_begin(axis); }
+                                    pan_moved(dx, dy) => { root.pan_move(dy); }
+                                    pan_finished(dx, dy, vx, vy) => { root.pan_end(vy); }
+                                    pan_cancelled => { root.active_axis = PanAxis.None; }
+                                }
+                                Chip { text: "生活"; active: root.search_tids == 160; clicked => { root.filter_changed(-1, -1, 160); }
+                                    pan_started(axis) => { root.pan_begin(axis); }
+                                    pan_moved(dx, dy) => { root.pan_move(dy); }
+                                    pan_finished(dx, dy, vx, vy) => { root.pan_end(vy); }
+                                    pan_cancelled => { root.active_axis = PanAxis.None; }
+                                }
+                                Chip { text: "美食"; active: root.search_tids == 221; clicked => { root.filter_changed(-1, -1, 221); }
+                                    pan_started(axis) => { root.pan_begin(axis); }
+                                    pan_moved(dx, dy) => { root.pan_move(dy); }
+                                    pan_finished(dx, dy, vx, vy) => { root.pan_end(vy); }
+                                    pan_cancelled => { root.active_axis = PanAxis.None; }
+                                }
+                                Chip { text: "鬼畜"; active: root.search_tids == 119; clicked => { root.filter_changed(-1, -1, 119); }
+                                    pan_started(axis) => { root.pan_begin(axis); }
+                                    pan_moved(dx, dy) => { root.pan_move(dy); }
+                                    pan_finished(dx, dy, vx, vy) => { root.pan_end(vy); }
+                                    pan_cancelled => { root.active_axis = PanAxis.None; }
+                                }
+                                Chip { text: "影视"; active: root.search_tids == 181; clicked => { root.filter_changed(-1, -1, 181); }
+                                    pan_started(axis) => { root.pan_begin(axis); }
+                                    pan_moved(dx, dy) => { root.pan_move(dy); }
+                                    pan_finished(dx, dy, vx, vy) => { root.pan_end(vy); }
+                                    pan_cancelled => { root.active_axis = PanAxis.None; }
+                                }
+                            }
+                        }
+                    }
+
+                    // ---- 视频 Tab 状态与网格 ----
+                    if root.search_tab == 0 : VerticalLayout {
+                        width: parent.width;
+                        padding-left: Spacing.page_margin;
+                        padding-right: Spacing.page_margin;
+                        spacing: 10px;
+                        alignment: start;
+
+                        // 骨架
+                        if root.search_state == 1 : VerticalLayout {
+                            spacing: 10px;
+                            for i in 3 : HorizontalLayout {
+                                spacing: Spacing.grid_gap;
+                                for j in 2 : Rectangle {
+                                    width: (parent.width - Spacing.grid_gap) / 2;
+                                    height: ((parent.width - Spacing.grid_gap) / 2) * 9 / 16 + 64px;
+                                    border-radius: Theme.radius_md;
+                                    background: Theme.surface;
+                                    border-width: 1px;
+                                    border-color: Theme.outline_variant;
+                                    opacity: 0.65;
+                                }
+                            }
+                        }
+
+                        // 错误
+                        if root.search_state == 3 : Rectangle {
+                            height: 160px;
+                            VerticalLayout {
+                                alignment: center;
+                                spacing: 12px;
+                                Text {
+                                    text: "搜索失败";
+                                    color: Theme.on_surface;
+                                    font-size: 15px;
+                                    font-weight: 600;
+                                    horizontal-alignment: center;
+                                }
+                                Text {
+                                    text: root.search_error;
+                                    color: Theme.on_surface_variant;
+                                    font-size: 12px;
+                                    horizontal-alignment: center;
+                                    wrap: word-wrap;
+                                    max-lines: 3;
+                                }
+                                Rectangle {
+                                    width: 110px;
+                                    height: 34px;
+                                    x: (parent.width - self.width) / 2;
+                                    border-radius: Theme.radius_full;
+                                    background: Theme.primary;
+                                    Text {
+                                        text: "点击重试";
+                                        color: Theme.on_primary;
+                                        font-size: 12px;
+                                        font-weight: 600;
+                                        horizontal-alignment: center;
+                                        vertical-alignment: center;
+                                    }
+                                    GestureArea {
+                                        tap(x, y) => { root.submit_keyword(root.search_submitted, -1); }
+                                    }
+                                }
+                            }
+                        }
+
+                        // 空结果
+                        if root.search_state == 2 && root.search_video_rows.length == 0 : Rectangle {
+                            height: 180px;
+                            Text {
+                                text: "没有找到相关视频\n换个关键词试试吧";
+                                color: Theme.outline;
+                                font-size: 14px;
+                                horizontal-alignment: center;
+                                vertical-alignment: center;
+                            }
+                        }
+
+                        // 双列网格
+                        for pair in root.search_video_rows : HorizontalLayout {
+                            spacing: Spacing.grid_gap;
+                            alignment: start;
+
+                            VideoCard {
+                                col_w: (root.width - Spacing.page_margin * 2 - Spacing.grid_gap) / 2;
+                                data: pair.left;
+                                clicked => { root.play_video(pair.left.id); }
+                                pan_started(axis) => { root.pan_begin(axis); }
+                                pan_moved(dx, dy) => { root.pan_move(dy); }
+                                pan_finished(dx, dy, vx, vy) => { root.pan_end(vy); }
+                                pan_cancelled => { root.active_axis = PanAxis.None; }
+                            }
+
+                            if pair.has_right : VideoCard {
+                                col_w: (root.width - Spacing.page_margin * 2 - Spacing.grid_gap) / 2;
+                                data: pair.right;
+                                clicked => { root.play_video(pair.right.id); }
+                                pan_started(axis) => { root.pan_begin(axis); }
+                                pan_moved(dx, dy) => { root.pan_move(dy); }
+                                pan_finished(dx, dy, vx, vy) => { root.pan_end(vy); }
+                                pan_cancelled => { root.active_axis = PanAxis.None; }
+                            }
+
+                            if !pair.has_right : Rectangle {
+                                width: (root.width - Spacing.page_margin * 2 - Spacing.grid_gap) / 2;
+                                height: 1px;
+                                background: transparent;
+                            }
+                        }
+                    }
+
+                    // ---- UP 主 Tab 列表 ----
+                    if root.search_tab == 1 : VerticalLayout {
+                        width: parent.width;
+                        padding-left: Spacing.page_margin;
+                        padding-right: Spacing.page_margin;
+                        spacing: 10px;
+                        alignment: start;
+
+                        if root.search_state == 1 : Rectangle {
+                            height: 90px;
+                            Text {
+                                text: "正在搜索 UP 主…";
+                                color: Theme.on_surface_variant;
+                                font-size: 13px;
+                                horizontal-alignment: center;
+                                vertical-alignment: center;
+                            }
+                        }
+                        if root.search_state == 3 : Rectangle {
+                            height: 120px;
+                            VerticalLayout {
+                                alignment: center;
+                                spacing: 10px;
+                                Text {
+                                    text: root.search_error;
+                                    color: Theme.on_surface_variant;
+                                    font-size: 12px;
+                                    wrap: word-wrap;
+                                    horizontal-alignment: center;
+                                }
+                                Rectangle {
+                                    width: 110px;
+                                    height: 34px;
+                                    x: (parent.width - self.width) / 2;
+                                    border-radius: Theme.radius_full;
+                                    background: Theme.primary;
+                                    Text {
+                                        text: "点击重试";
+                                        color: Theme.on_primary;
+                                        font-size: 12px;
+                                        font-weight: 600;
+                                        horizontal-alignment: center;
+                                        vertical-alignment: center;
+                                    }
+                                    GestureArea {
+                                        tap(x, y) => { root.submit_keyword(root.search_submitted, -1); }
+                                    }
+                                }
+                            }
+                        }
+                        if root.search_state == 2 && root.search_user_items.length == 0 : Rectangle {
+                            height: 160px;
+                            Text {
+                                text: "没有找到相关 UP 主";
+                                color: Theme.outline;
+                                font-size: 14px;
+                                horizontal-alignment: center;
+                                vertical-alignment: center;
+                            }
+                        }
+
+                        for user in root.search_user_items : UserCard {
+                            user: user;
+                            play_rep(bvid) => { root.play_video(bvid); }
+                            search_user_videos(uname) => { root.do_submit(uname, 0); }
+                            pan_started(axis) => { root.pan_begin(axis); }
+                            pan_moved(dx, dy) => { root.pan_move(dy); }
+                            pan_finished(dx, dy, vx, vy) => { root.pan_end(vy); }
+                            pan_cancelled => { root.active_axis = PanAxis.None; }
+                        }
+                    }
+
+                    // ---- 触底加载状态（两个 Tab 通用） ----
+                    if ((root.search_tab == 0 && root.search_video_rows.length > 0) || (root.search_tab == 1 && root.search_user_items.length > 0)) : VerticalLayout {
+                        spacing: 4px;
+                        padding-top: 6px;
+                        alignment: center;
+
+                        if root.search_loading_more : Rectangle {
+                            height: 36px;
+                            Text {
+                                text: "正在加载…";
+                                color: Theme.on_surface_variant;
+                                font-size: 12px;
+                                horizontal-alignment: center;
+                                vertical-alignment: center;
+                            }
+                        }
+                        if !root.search_loading_more && root.search_more_error != "" : Rectangle {
+                            height: 38px;
+                            Text {
+                                text: "加载失败，点此处重试";
+                                color: Theme.primary;
+                                font-size: 12px;
+                                font-weight: 600;
+                                horizontal-alignment: center;
+                                vertical-alignment: center;
+                            }
+                            GestureArea {
+                                tap(x, y) => { root.more_requested = false; root.load_more(); }
+                            }
+                        }
+                        if !root.search_loading_more && !root.search_has_more : Rectangle {
+                            height: 36px;
+                            Text {
+                                text: "— 没有更多了 —";
+                                color: Theme.outline;
+                                font-size: 11px;
+                                horizontal-alignment: center;
+                                vertical-alignment: center;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // 搜索页自己的左边缘右滑返回（宽度 28px，避开顶栏按钮热区）
+    // ------------------------------------------------------------------
+    GestureArea {
+        x: 0px;
+        y: root.body_top;
+        width: 28px;
+        height: Math.max(0px, root.height - root.body_top - root.safe_bottom);
+        vertical_enabled: false;
+        horizontal_enabled: true;
+        pan_started(axis) => { }
+        pan_moved(dx, dy) => { }
+        pan_finished(dx, dy, vx, vy) => {
+            if (dx > 24px || (vx / 1px) > 0.8) {
+                root.swipe_back();
+            }
+        }
+        pan_cancelled => { }
+    }
+}

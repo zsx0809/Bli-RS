@@ -16,6 +16,7 @@ pub mod client;
 pub mod detail;
 pub mod playurl;
 pub mod recommend;
+pub mod search;
 pub mod wbi;
 
 pub use auth::{Auth, PollState, QrCode};

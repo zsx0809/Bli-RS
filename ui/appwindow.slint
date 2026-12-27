@@ -34,12 +34,13 @@
 //   **不由 AppWindow 代管** —— 两个页面的手势语义完全不同。
 // ==============================================================================
 
-import { Theme, UiMetrics, NavTabType, VideoItemData, VideoRowPair, VideoDetailData, RelatedVideoData, CommentItemData, Spacing } from "theme.slint";
+import { Theme, UiMetrics, NavTabType, VideoItemData, VideoRowPair, VideoDetailData, RelatedVideoData, CommentItemData, SearchUserCardData, Spacing } from "theme.slint";
 import { TopBar } from "components/topbar.slint";
 import { NavigationDrawer } from "components/drawer.slint";
 import { RecommendView } from "views/recommend_view.slint";
 import { LiveView } from "views/live_view.slint";
 import { FollowView } from "views/follow_view.slint";
+import { SearchView } from "views/search_view.slint";
 import { VideoDetailView } from "views/video_detail_view.slint";
 import { PageSwipeArea } from "components/page_swipe.slint";
 
@@ -163,9 +164,56 @@ export component AppWindow inherits Window {
     callback load_more();
     callback open_search();
     callback open_message();
+    callback exit_search_view();
+    callback search_text_edited(string);
+    callback search_submit(string, int);
+    callback search_tab_changed(int);
+    callback search_filter_changed(int, int, int);
+    callback search_load_more();
+    callback search_clear_history();
+    callback search_remove_history(string);
 
-    // 0 = 推荐主页, 1 = 视频详情播放页
+    // ---- 搜索页状态（由 Rust 侧 src/search.rs 写入） ----
+    in-out property <bool> search_input_focused: false;
+    in-out property <string> search_text: "";
+    in-out property <string> search_submitted: "";
+    in-out property <length> search_scroll_y: 0px;
+    in-out property <string> search_default_keyword: "";
+    in-out property <[string]> search_history: [];
+    in-out property <[string]> search_hot: [];
+    in-out property <[string]> search_recommend: [];
+    in-out property <[string]> search_suggests: [];
+    in-out property <bool> search_suggest_loading: false;
+    in-out property <int> search_tab: 0;
+    in-out property <int> search_order: 0;
+    in-out property <int> search_duration: 0;
+    in-out property <int> search_tids: 0;
+    in-out property <int> search_state: 0;
+    in-out property <string> search_error: "";
+    in-out property <int> search_result_count: 0;
+    in-out property <bool> search_has_more: true;
+    in-out property <bool> search_loading_more: false;
+    in-out property <string> search_more_error: "";
+    in-out property <[VideoRowPair]> search_video_rows: [];
+    in-out property <[SearchUserCardData]> search_user_items: [];
+    in-out property <int> search_focus_tick: 0;
+    in-out property <int> search_unfocus_tick: 0;
+
+    /// 详情页退出统一入口（点返回按钮、侧滑返回、系统返回键都走这里）：
+    /// 复位全屏标志并回到进入详情前的来源页（首页或搜索结果）。
+    function leave_detail() {
+        if (root.is_fullscreen) {
+            root.is_fullscreen = false;
+            root.player_fullscreen_changed(false);
+        }
+        root.app_mode = root.detail_return_mode;
+        root.exit_detail_view();
+    }
+
+    // 0 = 推荐主页, 1 = 视频详情播放页, 2 = 搜索页
     in-out property <int> app_mode: 0;
+    /// 详情页关闭后回到哪个页面（0 = 首页推荐，2 = 搜索页保留搜索结果）
+    in-out property <int> detail_return_mode: 0;
     in-out property <VideoDetailData> current_detail;
     in-out property <[RelatedVideoData]> related_videos: [];
     in-out property <[CommentItemData]> video_comments: [];
@@ -288,31 +336,10 @@ export component AppWindow inherits Window {
     // 注意：FocusScope 不消费指针事件（它只在 focus-on-click 时处理 press），
     // 所以铺满全屏也不会影响下面任何手势。
     // --------------------------------------------------------------------------
-    forward-focus: key_handler;
-
-    key_handler := FocusScope {
-        // key-pressed 的返回值是 EventResult：accept / reject。
-        // Slint 里 callback 的返回值是**最后一个表达式**，不能写 `return accept;`，
-        // 所以这里用条件表达式一次性给出结论。
-        key-pressed(event) => {
-            // 抽屉优先：ESC / 返回都先关抽屉
-            if (root.drawer_open && (event.text == Key.Escape || event.text == Key.Back)) {
-                root.drawer_open = false;
-                root.drawer_changed();
-                accept
-            } else if (root.app_mode == 1 && (event.text == Key.Escape || event.text == Key.Back)) {
-                // 详情页：返回首页
-                root.app_mode = 0;
-                root.exit_detail_view();
-                accept
-            } else {
-                // 首页的返回交给系统 —— 与前身一致，返回键退出 App
-                reject
-            }
-        }
-    }
-
-
+    // 顶层 FocusScope 包裹全部 UI 层：
+    //   · focus-on-click: false → 不抢普通点击，也不抢 TextInput 的焦点
+    //   · forward-focus 初始焦点落在它身上，保证无输入框聚焦时安卓返回键一定有人接
+    //   · input 在它内部，聚焦时通过 capture-key-pressed 先行截获 Back
     // --------------------------------------------------------------------------
     // Tab 切换
     // --------------------------------------------------------------------------
@@ -374,6 +401,39 @@ export component AppWindow inherits Window {
         root.swipe_dx = 0px;
         anim_reset.start();
     }
+
+    forward-focus: key_handler;
+
+    key_handler := FocusScope {
+        focus-on-click: false;
+        focus-on-tab-navigation: false;
+
+        capture-key-pressed(event) => {
+            let is_back = event.text == Key.Back || event.text == Key.Escape;
+            // 抽屉优先：ESC / 返回都先关抽屉
+            if (root.drawer_open && is_back) {
+                root.drawer_open = false;
+                root.drawer_changed();
+                accept
+            } else if (root.app_mode == 1 && is_back) {
+                // 详情页：回到来源页（首页或搜索结果）
+                root.leave_detail();
+                accept
+            } else if (root.app_mode == 2 && is_back) {
+                // 搜索页：键盘开着先收键盘，键盘已关再退出搜索页
+                if (root.search_input_focused) {
+                    root.search_unfocus_tick = root.search_unfocus_tick + 1;
+                } else {
+                    root.app_mode = 0;
+                    root.exit_search_view();
+                }
+                accept
+            } else {
+                // 首页的返回交给系统 —— 返回键退出 App
+                reject
+            }
+        }
+
 
     // --------------------------------------------------------------------------
     // 主内容
@@ -463,7 +523,64 @@ export component AppWindow inherits Window {
     }
 
     // --------------------------------------------------------------------------
-    // 二级页面
+    // 搜索页（app_mode == 2）：全屏覆盖首页与底栏
+    // --------------------------------------------------------------------------
+    if root.app_mode == 2 : search_page := SearchView {
+        width: 100%;
+        height: 100%;
+        safe_top: root.safe_top;
+        safe_bottom: root.safe_bottom;
+
+        search_text <=> root.search_text;
+        search_submitted: root.search_submitted;
+        scroll_y <=> root.search_scroll_y;
+        search_default_keyword: root.search_default_keyword;
+        search_history: root.search_history;
+        search_hot: root.search_hot;
+        search_recommend: root.search_recommend;
+        search_suggests: root.search_suggests;
+        search_suggest_loading: root.search_suggest_loading;
+
+        search_tab: root.search_tab;
+        search_order: root.search_order;
+        search_duration: root.search_duration;
+        search_tids: root.search_tids;
+
+        search_state: root.search_state;
+        search_error: root.search_error;
+        search_result_count: root.search_result_count;
+        search_has_more: root.search_has_more;
+        search_loading_more: root.search_loading_more;
+        search_more_error: root.search_more_error;
+
+        search_video_rows: root.search_video_rows;
+        search_user_items: root.search_user_items;
+        input_focus_changed(v) => { root.search_input_focused = v; }
+        focus_tick: root.search_focus_tick;
+        unfocus_tick: root.search_unfocus_tick;
+        focus_restored => { key_handler.focus(); }
+
+        back_requested => {
+            // 点左上角返回箭头：直接退出搜索页回首页
+            root.app_mode = 0;
+            root.exit_search_view();
+        }
+        text_edited(t) => { root.search_text_edited(t); }
+        submit_keyword(kw, tab) => { root.search_submit(kw, tab); }
+        tab_changed(tab) => { root.search_tab_changed(tab); }
+        filter_changed(o, d, t) => { root.search_filter_changed(o, d, t); }
+        load_more => { root.search_load_more(); }
+        clear_history => { root.search_clear_history(); }
+        remove_history_item(kw) => { root.search_remove_history(kw); }
+        play_video(bvid) => { root.play_video(bvid); }
+        swipe_back => {
+            root.app_mode = 0;
+            root.exit_search_view();
+        }
+    }
+
+    // --------------------------------------------------------------------------
+    // 二级页面（视频详情）
     // --------------------------------------------------------------------------
     if root.app_mode == 1 : VideoDetailView {
         width: 100%;
@@ -477,8 +594,7 @@ export component AppWindow inherits Window {
         refresh_log_clicked => { root.refresh_log(); }
         clear_log_clicked => { root.clear_log(); }
         back_clicked => {
-            root.app_mode = 0;
-            root.exit_detail_view();
+            root.leave_detail();
         }
         like_clicked => { root.toggle_like(); }
         coin_clicked => { root.toggle_coin(); }
@@ -572,5 +688,7 @@ export component AppWindow inherits Window {
             root.drawer_open = false;
             root.drawer_changed();
         }
+    }
+
     }
 }

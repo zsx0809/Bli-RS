@@ -13,6 +13,7 @@ pub mod audio_out;
 pub mod audio_decoder;
 pub mod feed;
 pub mod login;
+pub mod search;
 
 slint::include_modules!();
 
@@ -365,6 +366,11 @@ fn android_main(app: slint::android::AndroidApp) {
         main_window.on_play_video(move |bvid| {
             let bvid = bvid.to_string();
             if let Some(w) = weak.upgrade() {
+                // 记录来源页面：从详情内的相关推荐连播时 app_mode 已经是 1，不覆盖来源
+                let mode = w.get_app_mode();
+                if mode != 1 {
+                    w.set_detail_return_mode(if mode == 2 { 2 } else { 0 });
+                }
                 // 自动播放是用户设置，每次进详情页都读一次当前值
                 let auto = win_for_auto.upgrade().map(|u| u.get_auto_play()).unwrap_or(true);
                 player::play(w.as_weak(), bvid, auto);
@@ -692,6 +698,66 @@ fn android_main(app: slint::android::AndroidApp) {
     }
 
     // 封面加载由 feed 模块在拿到数据后按批驱动，这里无需额外初始化
+
+    // ------------------------------------------------------------------------
+    // 搜索（顶栏搜索框 → 搜索页 app_mode = 2）
+    // ------------------------------------------------------------------------
+    {
+        let weak = main_window.as_weak();
+        main_window.on_open_search(move || {
+            search::open_search(weak.clone());
+        });
+    }
+    {
+        let weak = main_window.as_weak();
+        main_window.on_exit_search_view(move || {
+            search::exit_search(weak.clone());
+        });
+    }
+    {
+        let weak = main_window.as_weak();
+        main_window.on_search_text_edited(move |t| {
+            search::on_text_changed(weak.clone(), t.to_string());
+        });
+    }
+    {
+        let weak = main_window.as_weak();
+        main_window.on_search_submit(move |kw, tab| {
+            search::submit(weak.clone(), kw.to_string(), tab);
+        });
+    }
+    {
+        let weak = main_window.as_weak();
+        main_window.on_search_tab_changed(move |tab| {
+            search::change_tab(weak.clone(), tab);
+        });
+    }
+    {
+        let weak = main_window.as_weak();
+        main_window.on_search_filter_changed(move |o, d, t| {
+            search::change_filter(weak.clone(), o, d, t);
+        });
+    }
+    {
+        let weak = main_window.as_weak();
+        main_window.on_search_load_more(move || {
+            search::load_more(weak.clone());
+        });
+    }
+    {
+        let weak = main_window.as_weak();
+        main_window.on_search_clear_history(move || {
+            search::clear_history(weak.clone());
+        });
+    }
+    {
+        let weak = main_window.as_weak();
+        main_window.on_search_remove_history(move |kw| {
+            search::remove_history_item(weak.clone(), kw.to_string());
+        });
+    }
+    // 提前启动搜索页封面/头像回填 Timer（绑定 UI 线程事件循环）
+    search::ensure_image_pump();
 
     main_window.run().unwrap();
 }

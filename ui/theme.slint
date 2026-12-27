@@ -32,6 +32,24 @@ export struct VideoRowPair {
     has_right: bool,
 }
 
+/// 搜索结果中的 UP 主卡片数据
+export struct SearchUserCardData {
+    /// 用于回填头像的唯一 key（mid 字符串）
+    key: string,
+    uname: string,
+    face_url: string,
+    face: image,
+    fans_text: string,
+    videos_text: string,
+    level_text: string,
+    verify_desc: string,
+    sign: string,
+    is_live: bool,
+    /// 服务端内嵌的代表投稿（可直接播放），为空则不显示
+    rep_bvid: string,
+    rep_title: string,
+}
+
 /// 视频详情页面核心数据
 export struct VideoDetailData {
     bvid: string,

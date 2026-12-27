@@ -74,8 +74,17 @@ pub const POPULAR: &str = "/x/web-interface/popular";
 /// 搜索建议
 pub const SEARCH_SUGGEST: &str = "/x/web-interface/suggest";
 
-/// 搜索（分类）
+/// 搜索（分类，需 WBI 签名）
 pub const SEARCH_BY_TYPE: &str = "/x/web-interface/wbi/search/type";
+
+/// 默认搜索词（搜索框 placeholder 用）
+pub const SEARCH_DEFAULT: &str = "/x/web-interface/wbi/search/default";
+
+/// 热搜榜（s.search.bilibili.com，自带 top_list 置顶位 + list 榜单）
+pub const HOTWORD_URL: &str = "https://s.search.bilibili.com/main/hotword";
+
+/// 搜索页「猜你想搜 / 搜索推荐」词列表（App 端，需 appsign + App UA）
+pub const APP_SEARCH_RECOMMEND: &str = "/x/v2/search/recommend";
 
 // ------------------------------------------------------------------------------
 // 请求头

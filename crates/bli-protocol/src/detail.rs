@@ -415,7 +415,7 @@ mod tests {
     async fn fetch_comments_real() {
         let client = BiliClient::new().unwrap();
         // 经典视频 aid: 170001 (BV17x411w7KC)
-        let comments = client.video_comments(170001).await.unwrap();
+        let comments = client.video_comments(170001, 0).await.unwrap();
         println!("获取到 {} 条评论", comments.len());
         assert!(!comments.is_empty());
         println!("首条评论: {}: {}", comments[0].user_name, comments[0].content);
