@@ -358,8 +358,8 @@ let _ = env.call_method(&sv, "setVisibility", "(I)V", &[JValue::Int(0)]);
 
         let status_top = crate::android_window::status_bar_height_px();
         let default_h = (|| {
-            let res = env.call_method(&activity, "getResources", "()Landroid/content/res/Resources;").ok()?.l().ok()?;
-            let dm = env.call_method(&res, "getDisplayMetrics", "()Landroid/util/DisplayMetrics;").ok()?.l().ok()?;
+            let res = env.call_method(&activity, "getResources", "()Landroid/content/res/Resources;", &[]).ok()?.l().ok()?;
+            let dm = env.call_method(&res, "getDisplayMetrics", "()Landroid/util/DisplayMetrics;", &[]).ok()?.l().ok()?;
             let width_px = env.get_field(&dm, "widthPixels", "I").ok()?.i().unwrap_or(1240);
             Some((width_px as f32 * 9.0 / 16.0) as i32)
         })().unwrap_or(697);
