@@ -106,8 +106,8 @@ pub fn probe_format(
         );
         ds_guard.release_outer();
         if r != 0 {
-            drop(ds_guard);
             crate::video_decoder::raw_extractor::AMediaExtractor_delete(ex);
+            drop(ds_guard);
             return DEFAULT;
         }
 
@@ -176,8 +176,8 @@ fn decode_loop(
         );
         ds_guard.release_outer();
         if r != 0 {
-            drop(ds_guard);
             crate::video_decoder::raw_extractor::AMediaExtractor_delete(ex);
+            drop(ds_guard);
             return Err(format!("音频 setDataSourceCustom 失败: {r}"));
         }
 
@@ -207,8 +207,8 @@ fn decode_loop(
         }
 
         let Some(aidx) = audio_idx else {
-            drop(ds_guard);
             crate::video_decoder::raw_extractor::AMediaExtractor_delete(ex);
+            drop(ds_guard);
             return Err("没有找到音频轨".into());
         };
         crate::video_decoder::raw_extractor::AMediaExtractor_selectTrack(ex, aidx);
@@ -231,8 +231,8 @@ fn decode_loop(
         }
 
         let Some(codec) = MediaCodec::from_decoder_type(&mime) else {
-            drop(ds_guard);
             crate::video_decoder::raw_extractor::AMediaExtractor_delete(ex);
+            drop(ds_guard);
             return Err(format!("找不到 {mime} 音频解码器"));
         };
 
@@ -425,8 +425,8 @@ fn decode_loop(
         read_stop.store(true, Ordering::Relaxed);
         buffer.notify_all();
         codec.stop().ok();
-        drop(ds_guard);
         crate::video_decoder::raw_extractor::AMediaExtractor_delete(ex);
+        drop(ds_guard);
         crate::mxprobe::log_public(&format!(
             "[Audio] 解码结束, underrun={}",
             output.underrun_count()

@@ -311,15 +311,15 @@ fn decode_loop(
         ds_guard.release_outer();
 
         if r != 0 {
-            drop(ds_guard);
             raw_extractor::AMediaExtractor_delete(ex);
+            drop(ds_guard);
             return Err(format!("setDataSourceCustom 失败: {r}"));
         }
 
         let tracks = raw_extractor::AMediaExtractor_getTrackCount(ex);
         if tracks == 0 {
-            drop(ds_guard);
             raw_extractor::AMediaExtractor_delete(ex);
+            drop(ds_guard);
             return Err("文件里没有轨道".into());
         }
 
@@ -349,8 +349,8 @@ fn decode_loop(
         }
 
         let Some(vidx) = video_idx else {
-            drop(ds_guard);
             raw_extractor::AMediaExtractor_delete(ex);
+            drop(ds_guard);
             return Err("没有找到视频轨".into());
         };
 
@@ -365,15 +365,15 @@ fn decode_loop(
         let mut codec = match build_and_configure_codec(&mime, &format, &surface_ref) {
             Ok(c) => c,
             Err(e) => {
-                drop(ds_guard);
                 raw_extractor::AMediaExtractor_delete(ex);
+                drop(ds_guard);
                 return Err(e);
             }
         };
 
         if let Err(e) = codec.start() {
-            drop(ds_guard);
             raw_extractor::AMediaExtractor_delete(ex);
+            drop(ds_guard);
             return Err(format!("start 失败: {e:?}"));
         }
 
@@ -662,8 +662,8 @@ fn decode_loop(
         }
 
         codec.stop().ok();
-        drop(ds_guard);
         raw_extractor::AMediaExtractor_delete(ex);
+        drop(ds_guard);
     }
 
     Ok(())
