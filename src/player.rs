@@ -32,6 +32,8 @@ static CURRENT_AUDIO_BUFFER: Mutex<Option<std::sync::Arc<crate::stream_source::S
 static DOWNLOAD_CANCELS: Mutex<Vec<std::sync::Arc<AtomicBool>>> = Mutex::new(Vec::new());
 /// 后台重建视频解码器的代数（防多次 Resume/Start 叠加起多个解码器）
 static BG_RESUME_GEN: AtomicU64 = AtomicU64::new(0);
+/// 进度轮询代数：原地重播/切清晰度重启进度轮询时旧线程自动退出，防止双轮询并发触发连播
+static POLLER_GEN: AtomicU64 = AtomicU64::new(0);
 static LAST_KNOWN_VIDEO_PTS_US: AtomicI64 = AtomicI64::new(0);
 /// 用户在待播流 URL 尚未拉取完成前就点了播放键
 static USER_WANTS_PLAY: AtomicBool = AtomicBool::new(false);
@@ -2006,6 +2008,7 @@ fn spawn_progress_poller(window: slint::Weak<AppWindow>, session: u64, duration_
         });
     }
 
+    let poller_gen = POLLER_GEN.fetch_add(1, Ordering::SeqCst) + 1;
     std::thread::spawn(move || {
         let mut handled_end = false;
         let mut poller_notified_ready = false;
@@ -2013,7 +2016,9 @@ fn spawn_progress_poller(window: slint::Weak<AppWindow>, session: u64, duration_
         let mut last_seek_gen = 0u64;
         let mut seek_hold_until: Option<std::time::Instant> = None;
         loop {
-            if PLAY_SESSION.load(Ordering::SeqCst) != session {
+            if PLAY_SESSION.load(Ordering::SeqCst) != session
+                || POLLER_GEN.load(Ordering::SeqCst) != poller_gen
+            {
                 return;
             }
 
