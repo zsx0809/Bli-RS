@@ -66,9 +66,9 @@ impl BiliClient {
     ///   调用方应当把首次生成的 buvid 存盘，之后一直复用。
     pub fn with_buvid(buvid: Option<String>) -> Result<Self> {
         let http = reqwest::Client::builder()
-            // 15 秒对 JSON 接口够用，但下载视频流会超时。
-            // 这里统一放宽到 120 秒，接口层各自不需要再单独设置。
-            .timeout(Duration::from_secs(120))
+            // JSON 接口 15 秒超时快速失败重试（媒体流下载走独立的 stream_http 25s 超时）。
+            // 旧版统一 120s 导致弱网时 playurl/详情请求卡死两分钟画面一直没反应。
+            .timeout(Duration::from_secs(15))
             .connect_timeout(Duration::from_secs(10))
             // 必须显式开启：Cargo 的 feature 只是把解码器编进来，
             // 不调这两个方法 reqwest 不会发送 Accept-Encoding，

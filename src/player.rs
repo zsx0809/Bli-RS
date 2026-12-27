@@ -1121,7 +1121,6 @@ fn start_playback(
     }
 
     crate::mxprobe::log_public(&format!("[Player] 启动解码器: session={my_session}, path={}", path.display()));
-    let clock_for_first_frame = shared_clock.clone();
     let dec = crate::video_decoder::VideoDecoder::start(
         buffer,
         shared_clock.clone(),
@@ -1158,6 +1157,7 @@ fn start_playback(
         });
     }
 
+    dec.controls.duration_us.store(duration_us, Ordering::Relaxed);
     if let Ok(mut cur) = CURRENT.lock() {
         if let Some(mut old) = cur.take() {
             old.stop();
@@ -1660,7 +1660,12 @@ fn spawn_stream_download(
             None => crate::mxprobe::log_public(&format!("[{label}] 未能探测总长度（可能网络受限）")),
         }
 
-        // ---- 2. 完整缓存命中直接复用 ----
+        // ---- 2. 立即把探测到的总长度写给 SharedBuffer（否则 getSize 回调会傻等 5 秒！） ----
+        if let Some(total) = total_len {
+            buffer_dl.set_total(total);
+        }
+
+        // ---- 2b. 完整缓存命中直接复用 ----
         link_cached_if_any(&bvid_for_link, kind_char, session, total_len, &path_dl);
         let initial_cached_len = std::fs::metadata(&path_dl).map(|m| m.len()).unwrap_or(initial_cached_len);
         if let Some(total) = total_len {
@@ -2121,6 +2126,7 @@ fn spawn_progress_poller(window: slint::Weak<AppWindow>, session: u64, duration_
                 }
                 prev_raw_pts = pts;
 
+                let show_pts = show_pts.min(duration_us);
                 let frac = (show_pts as f64 / duration_us as f64).clamp(0.0, 1.0) as f32;
                 let cur_secs = show_pts.max(0) / 1_000_000;
                 let _ = window.upgrade_in_event_loop(move |ui| {

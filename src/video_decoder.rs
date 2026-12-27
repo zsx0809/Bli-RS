@@ -120,6 +120,7 @@ pub struct Controls {
     seek_serial: AtomicU64,
     last_pts_us: AtomicI64,
     ended: AtomicBool,
+    pub duration_us: AtomicI64,
 }
 
 impl Default for Controls {
@@ -130,6 +131,7 @@ impl Default for Controls {
             seek_serial: AtomicU64::new(0),
             last_pts_us: AtomicI64::new(-1),
             ended: AtomicBool::new(false),
+            duration_us: AtomicI64::new(0),
         }
     }
 }
@@ -411,12 +413,6 @@ fn decode_loop(
             }
 
             if let Some(target_us) = target_seek {
-                if controls.seek_serial.load(Ordering::SeqCst) != last_seek_serial {
-                    // 外部在此期间发起了更新的一次 seek，放弃本次过渡目标
-                    pending_seek = None;
-                    last_seek_serial = controls.seek_serial.load(Ordering::SeqCst);
-                    continue;
-                }
                 // 若在暂停态预览，不标记为 ended
                 const SEEK_TO_PREVIOUS_SYNC: i32 = 0;
                 const SEEK_TO_CLOSEST_SYNC: i32 = 2;
@@ -485,12 +481,6 @@ fn decode_loop(
                 }
             }
 
-            // 防止并发 seek 计数变化漏处理（例如连续点击快进）
-            let cur_serial = controls.seek_serial.load(Ordering::SeqCst);
-            if cur_serial != last_seek_serial {
-                last_seek_serial = cur_serial;
-                continue;
-            }
 
             // ---- 2. 已播完（EOS 已送显）：原地驻留，等待 seek / stop ----
             if eos_rendered {
@@ -633,11 +623,12 @@ fn decode_loop(
                     }
 
                     if pts_us >= 0 {
+                        let dur_us = controls.duration_us.load(Ordering::Relaxed);
                         let audio_pos_opt = clock
                             .as_ref()
                             .filter(|c| !c.is_dead() && !c.is_paused())
                             .map(|c| c.position_us())
-                            .filter(|&p| p > 0);
+                            .filter(|&p| p > 0 && (dur_us <= 0 || p <= dur_us + 2_000_000));
 
                         if let Some(audio_pos) = audio_pos_opt {
                             let diff_us = pts_us - audio_pos;
