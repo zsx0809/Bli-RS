@@ -34,12 +34,16 @@ mod imp {
     use jni::JavaVM;
     use std::ffi::c_void;
     use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::{Mutex, OnceLock};
+    use std::sync::Mutex;
 
     use crate::android_window;
 
     /// 我们的 SurfaceView 的全局引用，避免被 Java GC 回收
-    static SURFACE_VIEW: OnceLock<GlobalRef> = OnceLock::new();
+    static SURFACE_VIEW: std::sync::Mutex<Option<GlobalRef>> = std::sync::Mutex::new(None);
+
+    fn get_sv_ref() -> Option<GlobalRef> {
+        SURFACE_VIEW.lock().ok().and_then(|g| g.clone())
+    }
 
 
 
@@ -159,7 +163,9 @@ let _ = env.call_method(&sv, "setVisibility", "(I)V", &[JValue::Int(0)]);
         let Ok(global) = env.new_global_ref(&sv) else {
             return false;
         };
-        let _ = SURFACE_VIEW.set(global);
+        if let Ok(mut guard) = SURFACE_VIEW.lock() {
+            *guard = Some(global);
+        }
 
         eprintln!("[vid] SurfaceView 已创建并加入视图树");
         true
@@ -173,7 +179,7 @@ let _ = env.call_method(&sv, "setVisibility", "(I)V", &[JValue::Int(0)]);
     pub fn acquire_native_window() -> Option<crate::video_decoder::NativeWindowRef> {
         let vm = android_window::java_vm()?;
         let mut env = vm.attach_current_thread().ok()?;
-        let sv = SURFACE_VIEW.get()?;
+        let sv = get_sv_ref()?;
 
         // SurfaceView.getHolder() 返回的是接口 SurfaceHolder。
         // JNI 的 GetMethodID 会沿父类链 + 接口查找，所以这里能调通。
@@ -311,14 +317,11 @@ let _ = env.call_method(&sv, "setVisibility", "(I)V", &[JValue::Int(0)]);
         let Ok(mut env) = vm.attach_current_thread() else {
             return;
         };
-        let Some(sv) = SURFACE_VIEW.get() else {
-            return;
-        };
         let Some(activity) = android_window::activity_object() else {
             return;
         };
 
-        // 拿 decorView（父容器）
+        // 拿当前最新窗口的 decorView（旧窗口销毁后 decorView 引用已换，绝不能用旧缓存）
         let Ok(window) = env
             .call_method(&activity, "getWindow", "()Landroid/view/Window;", &[])
             .and_then(|v| v.l())
@@ -332,41 +335,81 @@ let _ = env.call_method(&sv, "setVisibility", "(I)V", &[JValue::Int(0)]);
             return;
         };
 
-        // removeView → addView，用原来那份 LayoutParams
-        let Ok(lp) = env
-            .call_method(sv.as_obj(), "getLayoutParams", "()Landroid/view/ViewGroup$LayoutParams;", &[])
-            .and_then(|v| v.l())
-        else {
+        // 1. 移除旧的 SurfaceView（如果存在）并释放它的 GlobalRef，让它与死掉的 Surface 彻底解绑
+        if let Ok(mut guard) = SURFACE_VIEW.lock() {
+            if let Some(old) = guard.take() {
+                let _ = env.call_method(
+                    &decor,
+                    "removeView",
+                    "(Landroid/view/View;)V",
+                    &[JValue::Object(old.as_obj())],
+                );
+            }
+        }
+
+        // 2. 全新 new 一个 SurfaceView 加入当前 decorView
+        let Ok(sv) = env.new_object(
+            "android/view/SurfaceView",
+            "(Landroid/content/Context;)V",
+            &[JValue::Object(&activity)],
+        ) else {
             return;
         };
 
-        let _ = env.call_method(
-            &decor,
-            "removeView",
-            "(Landroid/view/View;)V",
-            &[JValue::Object(sv.as_obj())],
-        );
-        let r = env.call_method(
+        let status_top = crate::android_window::status_bar_height_px();
+        let default_h = (|| {
+            let res = env.call_method(&activity, "getResources", "()Landroid/content/res/Resources;").ok()?.l().ok()?;
+            let dm = env.call_method(&res, "getDisplayMetrics", "()Landroid/util/DisplayMetrics;").ok()?.l().ok()?;
+            let width_px = env.get_field(&dm, "widthPixels", "I").ok()?.i().unwrap_or(1240);
+            Some((width_px as f32 * 9.0 / 16.0) as i32)
+        })().unwrap_or(697);
+
+        let Ok(lp) = env.new_object(
+            "android/widget/FrameLayout$LayoutParams",
+            "(II)V",
+            &[JValue::Int(-1), JValue::Int(default_h)],
+        ) else {
+            return;
+        };
+        let _ = env.set_field(&lp, "gravity", "I", JValue::Int(48));
+        let _ = env.set_field(&lp, "topMargin", "I", JValue::Int(status_top));
+
+        let added = env.call_method(
             &decor,
             "addView",
             "(Landroid/view/View;Landroid/view/ViewGroup$LayoutParams;)V",
-            &[JValue::Object(sv.as_obj()), JValue::Object(&lp)],
+            &[JValue::Object(&sv), JValue::Object(&lp)],
         );
-
-        let _ = env.call_method(sv.as_obj(), "setVisibility", "(I)V", &[JValue::Int(0)]);
-        let _ = env.call_method(sv.as_obj(), "setAlpha", "(F)V", &[JValue::Float(1.0)]);
-
-        if env.exception_check().unwrap_or(false) {
+        if added.is_err() || env.exception_check().unwrap_or(false) {
             let _ = env.exception_clear();
-            crate::mxprobe::log_public("[Surface] 重新 attach 失败");
+            crate::mxprobe::log_public("[Surface] 重建 SurfaceView addView 异常");
             return;
         }
-        crate::mxprobe::log_public(&format!("[Surface] 已强制重新 attach -> {}", r.is_ok()));
+
+        let _ = env.call_method(&sv, "setVisibility", "(I)V", &[JValue::Int(0)]);
+        let _ = env.call_method(&sv, "setAlpha", "(F)V", &[JValue::Float(1.0)]);
+        if env.exception_check().unwrap_or(false) {
+            let _ = env.exception_clear();
+        }
+
+        if let Ok(global) = env.new_global_ref(&sv) {
+            if let Ok(mut guard) = SURFACE_VIEW.lock() {
+                *guard = Some(global);
+            }
+            // 恢复当前分辨率自适应几何（如果是竖屏视频，更新为竖屏尺寸）
+            let is_vert = CUR_VERTICAL.load(Ordering::SeqCst);
+            let _ = is_vert;
+            update_adaptive_layout(is_vert);
+        }
+        if let Ok(mut lock) = LAST_LAYOUT.lock() {
+            *lock = None;
+        }
+        crate::mxprobe::log_public("[Surface] 已销毁旧 SurfaceView 并在当前窗口新建 SurfaceView");
     }
 
     /// 是否已创建过 SurfaceView
     pub fn surface_view_exists() -> bool {
-        SURFACE_VIEW.get().is_some()
+        SURFACE_VIEW.lock().map(|g| g.is_some()).unwrap_or(false)
     }
 
     /// 显示 / 隐藏视频层
@@ -383,7 +426,7 @@ let _ = env.call_method(&sv, "setVisibility", "(I)V", &[JValue::Int(0)]);
         let Ok(mut env) = vm.attach_current_thread() else {
             return;
         };
-        let Some(sv) = SURFACE_VIEW.get() else {
+        let Some(sv) = get_sv_ref() else {
             return;
         };
         let alpha = if visible { 1.0f32 } else { 0.0f32 };
@@ -513,7 +556,7 @@ let _ = env.call_method(&sv, "setVisibility", "(I)V", &[JValue::Int(0)]);
         let Ok(mut env) = vm.attach_current_thread() else {
             return;
         };
-        let Some(sv) = SURFACE_VIEW.get() else {
+        let Some(sv) = get_sv_ref() else {
             return;
         };
         let Some(activity) = android_window::activity_object() else {
@@ -583,7 +626,7 @@ let _ = env.call_method(&sv, "setVisibility", "(I)V", &[JValue::Int(0)]);
         let Ok(mut env) = vm.attach_current_thread() else {
             return;
         };
-        let Some(sv) = SURFACE_VIEW.get() else {
+        let Some(sv) = get_sv_ref() else {
             return;
         };
         let Some(activity) = android_window::activity_object() else {
@@ -853,7 +896,7 @@ let _ = env.call_method(&sv, "setVisibility", "(I)V", &[JValue::Int(0)]);
         let Ok(mut env) = vm.attach_current_thread() else {
             return;
         };
-        let Some(sv) = SURFACE_VIEW.get() else {
+        let Some(sv) = get_sv_ref() else {
             return;
         };
 
@@ -891,7 +934,7 @@ let _ = env.call_method(&sv, "setVisibility", "(I)V", &[JValue::Int(0)]);
         let Ok(mut env) = vm.attach_current_thread() else {
             return;
         };
-        let Some(sv) = SURFACE_VIEW.get() else {
+        let Some(sv) = get_sv_ref() else {
             return;
         };
 
@@ -933,7 +976,7 @@ let _ = env.call_method(&sv, "setVisibility", "(I)V", &[JValue::Int(0)]);
         let Ok(mut env) = vm.attach_current_thread() else {
             return;
         };
-        let Some(sv) = SURFACE_VIEW.get() else {
+        let Some(sv) = get_sv_ref() else {
             return;
         };
         let Some(activity) = android_window::activity_object() else {
@@ -1059,9 +1102,16 @@ pub fn setup_on_main_thread() -> bool {
     {
         // 若已存在，恢复可见性并设置默认 16:9 尺寸，确保 Surface 能被窗口系统及时创建
         if imp::surface_view_exists() {
-            crate::mxprobe::log_public("SurfaceView 已存在，重置可见与布局");
             imp::set_visible_on_main(true);
             imp::update_adaptive_layout(false);
+            // 检查现有 SurfaceView 的 Surface 是否还活着：若经历过 TerminateWindow 销毁，
+            // 旧 SurfaceView 可能带着永远 isValid=false 的死 Surface，必须直接换新的。
+            if acquire_native_window().is_none() {
+                crate::mxprobe::log_public("SurfaceView 已存在但 Surface 无效，立即重建全新 SurfaceView");
+                imp::force_reattach_on_main();
+            } else {
+                crate::mxprobe::log_public("SurfaceView 已存在且 Surface 有效，复用");
+            }
             return true;
         }
 
