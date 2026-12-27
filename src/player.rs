@@ -1574,7 +1574,7 @@ fn spawn_stream_download(
     let cancel_dl = cancel.clone();
     let path_dl = path.clone();
     let urls_dl = urls;
-    let bvid_for_link = bvid.clone();
+    let bvid_for_link = bvid.to_string();
     let kind_char: char = if label == "视频" { 'v' } else { 'a' };
 
     std::thread::spawn(move || {

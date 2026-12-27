@@ -175,7 +175,7 @@ static PENDING_REFRESH: std::sync::atomic::AtomicBool = std::sync::atomic::Atomi
 thread_local! {
     static CACHE_PRISTINE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// 当前会话已经拿到过封面位图的 bvid（避免重建列表时重复下载已有封面的图）
-    static LOADED_COVER_IDS: std::cell::RefCell<HashSet<String>> = const { std::cell::RefCell::new(HashSet::new()) };
+    static LOADED_COVER_IDS: std::cell::RefCell<HashSet<String>> = std::cell::RefCell::new(HashSet::new());
 }
 
 use std::sync::atomic::Ordering;
