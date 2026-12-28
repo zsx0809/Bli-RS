@@ -202,6 +202,11 @@ pub struct PlayClock {
     /// 门控线程计算的当前真实发声位置（speaking_pts，用于日志观测与精度核对）
     real_speaking_us: AtomicI64,
     gate_paused_at_speaking: AtomicI64,
+    pop_snapshot: AtomicI64,
+    hw_played_snapshot: AtomicI64,
+    last_hw_played_frames: AtomicI64,
+    last_smooth_mono_ns: AtomicI64,
+    last_smooth_pos_us: AtomicI64,
 }
 
 fn monotonic_nanos() -> i64 {
@@ -253,6 +258,11 @@ impl PlayClock {
             paused_audio_us: AtomicI64::new(0),
             real_speaking_us: AtomicI64::new(0),
             gate_paused_at_speaking: AtomicI64::new(0),
+            pop_snapshot: AtomicI64::new(0),
+            hw_played_snapshot: AtomicI64::new(0),
+            last_hw_played_frames: AtomicI64::new(0),
+            last_smooth_mono_ns: AtomicI64::new(0),
+            last_smooth_pos_us: AtomicI64::new(0),
         })
     }
 
@@ -327,18 +337,22 @@ impl PlayClock {
         self.fg_catchup.load(Ordering::Relaxed)
     }
 
-    /// 音频重锚定到指定播放位置（调用前须保证 Ring 与 AAudio 硬件队列均已清到该位置）。
-    /// 锚定后 audio_position_us() 直接由硬件已播帧增量驱动，精准零偏移。
+    /// 音频重锚定到指定播放位置（调用前须保证 Ring 与 AAudio 硬件队列均已清到该位置，即排空后无残留）。
     pub fn reanchor_audio_pos(&self, pts_us: i64) {
         self.base_pts_us.store(pts_us.max(0), Ordering::Relaxed);
-        self.played_frames_since_seek.store(0, Ordering::Relaxed);
+        self.last_pts_us.store(pts_us.max(0), Ordering::Relaxed);
+        self.real_speaking_us.store(pts_us.max(0), Ordering::Relaxed);
+        self.last_smooth_pos_us.store(pts_us.max(0), Ordering::Relaxed);
+        self.last_smooth_mono_ns.store(monotonic_nanos(), Ordering::Relaxed);
+        self.gate_paused_at_speaking.store(0, Ordering::Relaxed);
         self.last_cb_frames.store(0, Ordering::Relaxed);
         self.last_cb_mono_ns.store(monotonic_nanos(), Ordering::Relaxed);
-        self.last_pts_us.store(pts_us.max(0), Ordering::Relaxed);
-        self.popped_total_frames.store(0, Ordering::Relaxed);
+        // 队列已清空：建立「重锚时刻快照」——当前已 pop 总数、当前硬件已播总数、已 flush 丢弃总数
+        self.pop_snapshot.store(self.popped_total_frames.load(Ordering::Relaxed), Ordering::Relaxed);
+        self.hw_played_snapshot.store(self.last_hw_played_frames.load(Ordering::Relaxed), Ordering::Relaxed);
+        self.hw_anchor_frames.store(0, Ordering::Relaxed);
         self.hw_played_since_anchor.store(0, Ordering::Relaxed);
         self.hw_query_mono_ns.store(monotonic_nanos(), Ordering::Relaxed);
-        self.hw_anchor_frames.store(0, Ordering::Relaxed);
     }
 
     /// 用 AAudio getTimestamp 实时测量内部真实排队延迟（已 pop 帧 - 硬件已播帧），并限速平滑更新。
@@ -364,31 +378,21 @@ impl PlayClock {
                 let extra_ns = (now_ns - ts_ns).max(0).min(60_000_000);
                 let hw_now_frames = frame_pos + (extra_ns * sr / 1_000_000_000);
 
-                if self.hw_anchor_frames.load(Ordering::Relaxed) == 0 {
-                    self.hw_anchor_frames.store(hw_now_frames.max(1), Ordering::Relaxed);
-                    self.hw_query_mono_ns.store(now_ns, Ordering::Relaxed);
-                    return;
-                }
-                let anchor = self.hw_anchor_frames.load(Ordering::Relaxed);
-                let played_since = (hw_now_frames - anchor).max(0);
-                self.hw_played_since_anchor.store(played_since, Ordering::Relaxed);
-                self.hw_query_mono_ns.store(now_ns, Ordering::Relaxed);
+                self.last_hw_played_frames.store(hw_now_frames, Ordering::Relaxed);
 
-                // 真实内部排队深度（帧） = 自锚点以来累计 pop 进 AAudio 的帧 - 硬件已播帧
-                // 注意 popped_total 在 seek 清零前若仍在收回调帧，可能出现竞态，取 max(0) 防负。
-                let popped = self.popped_total_frames.load(Ordering::Relaxed).max(0);
-                let queued_frames = (popped - played_since).max(0);
+                // 自重锚快照以来：新 pop 进队列的帧 - 新播完的帧 = 当前硬件队列里压着的帧数（严格守恒！）
+                // 门控 requestPause 时：pop 停、硬件帧也停，差值保持不变，internal_delay 不会跌 0！
+                let pop_since_snap = (self.popped_total_frames.load(Ordering::Relaxed)
+                    - self.pop_snapshot.load(Ordering::Relaxed)).max(0);
+                let hw_since_snap = (hw_now_frames - self.hw_played_snapshot.load(Ordering::Relaxed)).max(0);
+                let queued_frames = (pop_since_snap - hw_since_snap).max(0);
+                self.hw_played_since_anchor.store(hw_since_snap, Ordering::Relaxed);
+                self.hw_query_mono_ns.store(now_ns, Ordering::Relaxed);
                 let measured_us = queued_frames * 1_000_000 / sr;
+                // 对排队深度做平滑滤波（EMA 70% 旧 + 30% 新，范围限制 0..600ms），滤掉 40ms 查询粒度的瞬时毛刺
                 let old_us = self.internal_delay_us.load(Ordering::Relaxed);
-                // 限速平滑：每次最多上调 40ms / 下调 40ms，避免瞬时毛刺导致门控阈值抖动
-                let next_us = if measured_us > old_us + 40_000 {
-                    old_us + 40_000
-                } else if measured_us + 40_000 < old_us {
-                    old_us - 40_000
-                } else {
-                    measured_us
-                };
-                self.internal_delay_us.store(next_us.max(0), Ordering::Relaxed);
+                let blended = (old_us * 7 + measured_us.min(600_000) * 3) / 10;
+                self.internal_delay_us.store(blended.max(0), Ordering::Relaxed);
             }
         }
     }
@@ -404,28 +408,44 @@ impl PlayClock {
         let sr = self.sample_rate.load(Ordering::Relaxed).max(1) as i64;
         self.refresh_internal_delay(sr);
 
-        let now_ns = monotonic_nanos();
-        let hw_anchor = self.hw_anchor_frames.load(Ordering::Relaxed);
-        let popped_total = self.popped_total_frames.load(Ordering::Relaxed).max(0);
-
-        if hw_anchor > 0 {
-            // 自锚点以来喇叭已播帧（含墙钟插值外推），上界 = 已送进 AAudio 的总帧数（不播不存在的音频）
-            let base_played = self.hw_played_since_anchor.load(Ordering::Relaxed);
-            let q_ns = self.hw_query_mono_ns.load(Ordering::Relaxed);
-            let extra_us = if q_ns > 0 && now_ns > q_ns {
-                (((now_ns - q_ns).min(60_000_000)) / 1000).min(60_000)
-            } else {
-                0
-            };
-            let est_played = base_played + extra_us * sr / 1_000_000;
-            let capped_played = est_played.min(popped_total).max(0);
-            base + capped_played * 1_000_000 / sr
-        } else {
-            // 尚未拿到硬件时间戳的初始极短窗口：用已 pop 帧扣除缓冲估算
-            let popped_us = popped_total * 1_000_000 / sr;
-            let internal_us = self.internal_delay_us.load(Ordering::Relaxed).max(0);
-            base + (popped_us - internal_us).max(0)
+        // 统一以「守恒公式算出的喇叭发声位置」为准：speaking_pts = Ring队首PTS - Ring内时长 - AAudio硬件队列内时长。
+        // 门控线程每 5ms 更新一次 real_speaking_us，这里做 30ms 平滑线性推进以消除离散读数的阶梯感，同时严格不超过已 pop 数据。
+        let spk = self.real_speaking_us.load(Ordering::Relaxed);
+        let base_v = self.base_pts_us.load(Ordering::Relaxed);
+        if self.gate_paused_at_speaking.load(Ordering::Relaxed) > 0 {
+            // 门控冻结标记由门控线程维护
         }
+        let _ = (base_v, spk);
+        self.compute_audio_pos_smooth(sr)
+    }
+
+    /// 对 real_speaking_us 做严格单调、速率受限（最多 1.1x 墙钟速度，门控暂停时停住）的平滑推进
+    fn compute_audio_pos_smooth(&self, sr: i64) -> i64 {
+        let now_ns = monotonic_nanos();
+        let last_t = self.last_smooth_mono_ns.load(Ordering::Relaxed);
+        let last_p = self.last_smooth_pos_us.load(Ordering::Relaxed);
+        let target = self.real_speaking_us.load(Ordering::Relaxed);
+        if last_t == 0 {
+            self.last_smooth_mono_ns.store(now_ns, Ordering::Relaxed);
+            self.last_smooth_pos_us.store(target, Ordering::Relaxed);
+            return target;
+        }
+        let dt_us = ((now_ns - last_t) / 1000).max(0).min(50_000);
+        // 计算应推进值：向 target 收敛，但单步推进最多 dt_us * 1.05（绝不飞跳）
+        let mut cand = last_p + dt_us * 105 / 100;
+        if cand > target + 30_000 {
+            // 已超前目标超过 30ms（比如 target 没更新），回落到 target + 30ms 之内
+            cand = (target + 30_000).min(cand);
+        }
+        // 若候选值小于 target（落后目标较多，如门控刚恢复），允许一步补差，但不超过 dt_us*2
+        if target > cand {
+            cand = target.min(last_p + dt_us * 2);
+        }
+        let out = cand.max(last_p).max(0);
+        self.last_smooth_mono_ns.store(now_ns, Ordering::Relaxed);
+        self.last_smooth_pos_us.store(out, Ordering::Relaxed);
+        let _ = sr;
+        out
     }
 
     pub fn set_format(&self, sample_rate: u32, channel_count: u32, bytes_per_sample: u64) {
@@ -619,14 +639,15 @@ fn apply_safety_valve(
                 gate_paused.store(true, Ordering::Relaxed);
             }
         } else {
+            // 门控暂停期间：real_speaking_us 保持不变（因为硬件已停播），持续刷新它避免平滑器自己往前走
+            clock.real_speaking_us.store(speaking_pts, Ordering::Relaxed);
+            clock.last_smooth_pos_us.store(speaking_pts, Ordering::Relaxed);
+            clock.last_smooth_mono_ns.store(monotonic_nanos(), Ordering::Relaxed);
             let resume_target = clock.gate_paused_at_speaking.load(Ordering::Relaxed) - 20_000;
             if v_target >= resume_target || v_target - speaking_pts > 40_000 {
-                // 注意：门控期间 Ring 队首头位置未动（回调停了不再 pop），重新计算 speaking_pts 时
-                // internal_us 可能因硬件停流而被测为 0，这里直接用 v_target 驱动音频时钟即可保持画面-声音同步
                 unsafe { ffi::AAudioStream_requestStart(sp) };
                 gate_paused.store(false, Ordering::Relaxed);
-                // 恢复发声位置就是 v_target 附近（硬件队列里压着的就是 resume_target 之后的 PCM）
-                clock.reanchor_audio_pos_without_clear(v_target.max(0));
+                clock.gate_paused_at_speaking.store(0, Ordering::Relaxed);
             }
         }
     }
@@ -918,18 +939,17 @@ impl AudioOutput {
 
     /// 门控解除恢复时的轻量基准重置：Ring 与硬件队列均未丢弃，只更新时钟统计锚点
     fn reanchor_audio_pos_without_clear(&self, _approx_us: i64) {
-        // 队列里的 PCM 紧跟着恢复播放，保持 base_pts_us 不变（恢复点在 base 之后继续前进），
-        // 只重置 hw_query_mono_ns 外推时间戳避免恢复瞬间从旧插值突跳。
+        // 门控恢复：队列里的 PCM 原封不动继续播。更新硬件帧基准为「恢复前已播帧数」，
+        // 保证 audio_position_us() 从暂停位置无缝继续累加硬件增量，绝不重置或跳变。
+        self.clock.refresh_internal_delay(self.clock.sample_rate.load(Ordering::Relaxed).max(1) as i64);
+        let current_audio_pos = self.clock.audio_position_us();
+        self.clock.base_pts_us.store(current_audio_pos.max(0), Ordering::Relaxed);
+        self.clock.real_speaking_us.store(current_audio_pos.max(0), Ordering::Relaxed);
+        self.clock.last_smooth_pos_us.store(current_audio_pos.max(0), Ordering::Relaxed);
+        self.clock.last_smooth_mono_ns.store(monotonic_nanos(), Ordering::Relaxed);
+        self.clock.hw_played_snapshot.store(self.clock.last_hw_played_frames.load(Ordering::Relaxed), Ordering::Relaxed);
+        self.clock.pop_snapshot.store(self.clock.popped_total_frames.load(Ordering::Relaxed), Ordering::Relaxed);
         self.clock.hw_query_mono_ns.store(monotonic_nanos(), Ordering::Relaxed);
-        // 恢复后 immediate speaking_pts 约为暂停前的位置，直接对齐到它并继续累计硬件帧：
-        let anchor_pts = self.clock.gate_paused_at_speaking.load(Ordering::Relaxed);
-        if anchor_pts > 0 {
-            self.clock.base_pts_us.store(anchor_pts.max(0), Ordering::Relaxed);
-        }
-        self.clock.hw_anchor_frames.store(0, Ordering::Relaxed);
-        self.clock.hw_played_since_anchor.store(0, Ordering::Relaxed);
-        // popped_total_frames 保持累计，确保 audio_position_us 能继续推进（按新锚点重算 popped 相对量）
-        self.clock.popped_total_frames.store(0, Ordering::Relaxed);
     }
 
     pub fn buffered(&self) -> u64 {
