@@ -80,6 +80,8 @@ impl Ring {
 pub struct PlayClock {
     written_bytes: AtomicU64,
     played_bytes: AtomicU64,
+    stream_ptr: AtomicU64, // 非 0 时可直接在 position_us() 按需拉取最新硬件时间戳
+    last_ts_query_ns: AtomicI64,
     hw_frames: AtomicI64,
     hw_time_ns: AtomicI64,
     hw_base: AtomicI64,
@@ -113,6 +115,8 @@ impl PlayClock {
         Arc::new(Self {
             written_bytes: AtomicU64::new(0),
             played_bytes: AtomicU64::new(0),
+            stream_ptr: AtomicU64::new(0),
+            last_ts_query_ns: AtomicI64::new(0),
             hw_frames: AtomicI64::new(-1),
             hw_time_ns: AtomicI64::new(0),
             hw_base: AtomicI64::new(0),
@@ -131,6 +135,33 @@ impl PlayClock {
         if self.dead.load(Ordering::Relaxed) {
             return -1;
         }
+
+        // 按需主动查询 AAudio 硬件时间戳（最多每 20ms 查一次）：
+        // 媒体缓冲模式下回调周期可能长达 0.5s（burst=24000），若只在回调里刷新，
+        // 加上外推封顶，时钟就会「卡死数百毫秒再猛跳数百毫秒」呈锯齿波，把视频同步逼成反复丢帧。
+        let now_ns_pre = monotonic_nanos();
+        let last_q = self.last_ts_query_ns.load(Ordering::Relaxed);
+        if !self.paused.load(Ordering::Relaxed) && now_ns_pre - last_q >= 20_000_000 {
+            self.last_ts_query_ns.store(now_ns_pre, Ordering::Relaxed);
+            let sp = self.stream_ptr.load(Ordering::Relaxed) as usize as *mut ffi::AAudioStream;
+            if !sp.is_null() {
+                unsafe {
+                    let mut frame_pos: i64 = -1;
+                    let mut ts_ns: i64 = 0;
+                    if ffi::AAudioStream_getTimestamp(sp, 1, &mut frame_pos, &mut ts_ns)
+                        == ffi::AAUDIO_OK as i32
+                        && frame_pos >= 0
+                    {
+                        let prev_hw = self.hw_frames.load(Ordering::Relaxed);
+                        if prev_hw < 0 || frame_pos >= prev_hw {
+                            self.hw_frames.store(frame_pos, Ordering::Relaxed);
+                            self.hw_time_ns.store(ts_ns, Ordering::Relaxed);
+                        }
+                    }
+                }
+            }
+        }
+
         let base = self.base_pts_us.load(Ordering::Relaxed);
         let fb = self.frame_bytes.load(Ordering::Relaxed).max(1);
         let sr = self.sample_rate.load(Ordering::Relaxed).max(1);
@@ -145,7 +176,9 @@ impl PlayClock {
             let extra_frames = if !self.paused.load(Ordering::Relaxed) && hw_ts_ns > 0 {
                 let now_ns = monotonic_nanos();
                 let elapsed_ns = (now_ns - hw_ts_ns).max(0);
-                let capped_ns = elapsed_ns.min(100_000_000);
+                // 线性外推不再用 100ms 硬封顶（否则回调间隔 >100ms 时时钟必然冻结成锯齿）；
+                // 只设 2s 宽防呆上限防止异常时间戳污染。
+                let capped_ns = elapsed_ns.min(2_000_000_000);
                 (capped_ns as f64 * sr as f64 / 1_000_000_000.0) as i64
             } else {
                 0
@@ -398,6 +431,8 @@ impl AudioOutput {
                 drop(Box::from_raw(cb_raw));
                 return Err(format!("启动音频流失败: {start_status}"));
             }
+            clock.stream_ptr.store(stream as usize as u64, Ordering::Relaxed);
+            clock.last_ts_query_ns.store(0, Ordering::Relaxed);
 
             crate::mxprobe::log_public(&format!(
                 "[Audio] AAudio 已开启 {sample_rate}Hz {channel_count}ch"
@@ -417,6 +452,7 @@ impl AudioOutput {
     /// AAudioStream_close 保证返回后回调不再执行，因此随后释放 cb_ctx 绝对安全。
     pub fn close_now(&self) {
         self.clock.kill();
+        self.clock.stream_ptr.store(0, Ordering::Relaxed);
         let ptr = match self.stream_ptr.lock() {
             Ok(mut g) => {
                 let p = *g;
