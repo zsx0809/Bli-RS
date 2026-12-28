@@ -553,7 +553,7 @@ fn decode_loop(
                                 Ok(DequeuedInputBufferResult::Buffer(mut buf)) => {
                                     let dst = buf.buffer_mut();
                                     let n = len.min(dst.len());
-                                    dst[..n]
+                                    std::slice::from_raw_parts_mut(dst.as_mut_ptr() as *mut u8, n)
                                         .copy_from_slice(&sample_buf[..n]);
                                     if codec
                                         .queue_input_buffer(buf, 0, n, pts_us.max(0) as u64, 0)

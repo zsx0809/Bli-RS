@@ -381,7 +381,8 @@ fn decode_loop(
                                 Ok(DequeuedInputBufferResult::Buffer(mut buf)) => {
                                     let dst = buf.buffer_mut();
                                     let n = len.min(dst.len());
-                                    dst[..n].copy_from_slice(&sample_buf[..n]);
+                                    std::slice::from_raw_parts_mut(dst.as_mut_ptr() as *mut u8, n)
+                                        .copy_from_slice(&sample_buf[..n]);
                                     let pts_us = if pts >= 0 { pts as u64 } else { 0 };
                                     if codec.queue_input_buffer(buf, 0, n, pts_us, 0).is_ok() {
                                         pending_sample = None;
