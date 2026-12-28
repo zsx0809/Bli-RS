@@ -203,6 +203,8 @@ fn report_fail_for(window: &slint::Weak<AppWindow>, session: u64, msg: String) {
 static IN_BACKGROUND: AtomicBool = AtomicBool::new(false);
 /// 进后台时是否主动停掉了视频解码器（回前台只在这种情况下才重建，避免重复叠解码器）
 static VIDEO_STOPPED_BY_BG: AtomicBool = AtomicBool::new(false);
+/// 前台视频重建防重入锁（1.5s 窗口内只允许一个重建任务执行）
+static RESUME_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
 /// 当前 Activity 窗口是否收到了真正的 MainEvent::Destroy（区别于后台 Stop 或异常退出事件循环）
 static WINDOW_DESTROYED_FLAG: AtomicBool = AtomicBool::new(false);
 /// Activity 重建时标记「正在保活迁移播放会话到新窗口」，防止 Start 与新窗口绑定互相抢重建
@@ -297,12 +299,29 @@ pub fn on_lifecycle(kind: &str) {
             return;
         }
 
-        // 只有在后台确实停掉了解码器、或当前没有解码器但处于播放会话中时才重建
+        // 只有在后台确实停掉了解码器、或当前没有解码器但处于播放会话中时才重建。
+        // 防抖：正在执行重建（1.5s 内已有线程在处理 CURRENT）时忽略重复的 Start/Resume，避免多线程互相 stop 对方的解码器！
         if was_bg || VIDEO_STOPPED_BY_BG.load(Ordering::SeqCst) {
+            if RESUME_IN_FLIGHT.swap(true, Ordering::SeqCst) {
+                crate::mxprobe::log_public(&format!("[Lifecycle] {kind} 忽略：已有前台视频重建正在进行中"));
+                return;
+            }
             VIDEO_STOPPED_BY_BG.store(false, Ordering::SeqCst);
             resume_video_after_background();
+            std::thread::spawn(|| {
+                std::thread::sleep(std::time::Duration::from_millis(1500));
+                RESUME_IN_FLIGHT.store(false, Ordering::SeqCst);
+            });
         }
     }
+}
+
+fn current_video_pts_safe() -> i64 {
+    CURRENT
+        .lock()
+        .ok()
+        .and_then(|c| c.as_ref().map(|d| d.controls.last_pts_us()))
+        .unwrap_or(0)
 }
 
 /// 回前台后重建视频链路（Surface → 解码器），音频不受影响。
@@ -417,11 +436,16 @@ fn resume_video_after_background() {
         if let Some(ref c) = clock {
             let clk_to = c.clone();
             let sess_for_to = session;
+            let gen_for_to = gen;
             std::thread::spawn(move || {
-                let mut attempts = 0;
-                for _ in 0..30 {
-                    std::thread::sleep(std::time::Duration::from_millis(350));
+                let mut last_pts_seen = -1i64;
+                let mut last_progress_at = std::time::Instant::now();
+                let mut reseek_count = 0;
+                for _ in 0..50 {
+                    std::thread::sleep(std::time::Duration::from_millis(300));
+                    // 严格按 BG_RESUME_GEN + PLAY_SESSION 双重校验退出，旧重建任务的监控绝不干预新解码器！
                     if PLAY_SESSION.load(Ordering::SeqCst) != sess_for_to
+                        || BG_RESUME_GEN.load(Ordering::SeqCst) != gen_for_to
                         || IN_BACKGROUND.load(Ordering::SeqCst)
                     {
                         return;
@@ -429,9 +453,20 @@ fn resume_video_after_background() {
                     if !clk_to.is_fg_catchup() {
                         return; // 已正常对齐交棒
                     }
-                    attempts += 1;
-                    if attempts % 10 == 0 {
-                        // 每 3.5 秒把视频 seek 重新拉到最新音频位置，追赶正在前进的声音
+                    let cur_pts = CURRENT
+                        .lock()
+                        .ok()
+                        .and_then(|c| c.as_ref().map(|d| d.controls.last_pts_us()))
+                        .unwrap_or(-1);
+                    if cur_pts != last_pts_seen {
+                        last_pts_seen = cur_pts;
+                        last_progress_at = std::time::Instant::now();
+                    }
+                    // 只有画面 PTS 连续 3.5 秒纹丝不动（说明 seek 目标区下载断粮卡死了），才重发一次新 seek！
+                    // 画面正在推进时绝不打断解码器。
+                    if last_progress_at.elapsed() >= std::time::Duration::from_millis(3500) {
+                        last_progress_at = std::time::Instant::now();
+                        reseek_count += 1;
                         let fresh_a = clk_to.audio_position_us().max(0);
                         if let Ok(cur) = CURRENT.lock() {
                             if let Some(ref d) = *cur {
@@ -439,19 +474,16 @@ fn resume_video_after_background() {
                             }
                         }
                         crate::mxprobe::log_public(&format!(
-                            "[AVSync] 回前台视频仍在追赶中，重发 seek 到最新音频位置 {}ms (attempt={})",
-                            fresh_a / 1000, attempts / 10
+                            "[AVSync] 回前台画面 3.5s 无进展（v={}ms），重发 seek 到最新音频 {}ms (#{reseek_count})",
+                            cur_pts / 1000, fresh_a / 1000
                         ));
                     }
                 }
-                // 10.5s 仍未对齐的极端网络：强制画面 seek 到当前音频位置后再交棒，保证不带着大偏差切模式
-                let fresh_a = clk_to.audio_position_us().max(0);
-                if let Ok(cur) = CURRENT.lock() {
-                    if let Some(ref d) = *cur {
-                        d.controls.request_seek(fresh_a);
-                    }
-                }
-                crate::mxprobe::log_public("[AVSync] 回前台追赶达到最终尝试上限，强制画面 seek 对齐音频后交棒");
+                // 15s 仍未对齐：交棒前把音频重锚到当前画面位置（既然网络太慢，让声音贴画面是最稳的）
+                clk_to.reanchor_audio_pos(current_video_pts_safe().max(0));
+                clk_to.set_fg_catchup(false);
+                clk_to.set_video_master(true);
+                crate::mxprobe::log_public("[AVSync] 回前台追赶达到 15s 上限，以画面当前位置重锚音频后切回音频追视频");
             });
         }
 
@@ -2149,7 +2181,7 @@ fn spawn_stream_download(
         // 顺手清理同 bvid 其它会话留下的完整/半截文件（此时硬链接已建立，inode 引用计数 >1 不丢数据）
         cleanup_stale_session_files(&bvid_for_link, kind_char, &path_dl);
 
-        const CHUNK_SIZE: u64 = 2 * 1024 * 1024; // 2 MB 标准分块（无 25s 总超时，可完整下完）
+        const CHUNK_SIZE: u64 = 512 * 1024; // 512 KB 分块：弱网/seek 优先块响应快 4 倍，顺序预读配合让位不留空洞
         let mut next_seq_pos: u64 = 0; // 顺序预读游标：只按真实写入字节推进，绝不跳过重下
         let tx_opt = std::sync::Arc::new(std::sync::Mutex::new(Some(tx_ready)));
         let mut consecutive_failures: u32 = 0;
@@ -2300,7 +2332,7 @@ fn spawn_stream_download(
                     // 若 cur_prio 就在本块内，本块下下去马上就能喂饱解码器，绝不让位切碎块。
                     let cur_prio = buffer_prog.priority();
                     let elapsed_ms = block_started_at.elapsed().as_millis();
-                    let enough_progress = (cur_end - range_start) >= 128 * 1024 || elapsed_ms >= 150;
+                    let enough_progress = (cur_end - range_start) >= 32 * 1024 || elapsed_ms >= 60;
                     if enough_progress
                         && cur_prio > 0
                         && (cur_prio < range_start || cur_prio >= range_end)
