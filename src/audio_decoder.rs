@@ -325,6 +325,9 @@ fn decode_loop(
                 }
             }
 
+            // 运行音频追视频安全阀（落后画面超阈值时丢弃 Ring 中旧 PCM 追赶）
+            output.tick_safety_valve();
+
             // 暂停时不推进解码，避免缓冲继续播放
             if output.clock.is_paused() && seek_drop_until_us.is_none() {
                 std::thread::sleep(Duration::from_millis(20));
