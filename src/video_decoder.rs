@@ -385,8 +385,6 @@ fn decode_loop(
         let mut eos_rendered = false;
         let mut seeking_flush_needed = false;
 
-        let mut first_pts: Option<i64> = None;
-        let mut start_instant: Option<Instant> = None;
         let mut first_frame_sent = false;
         let mut on_first_frame = Some(on_first_frame);
         let mut seek_drop_until_us: Option<i64> = None;
@@ -405,6 +403,11 @@ fn decode_loop(
         let mut stat_pending = 0usize;
         // 暂停期间执行了 seek：标记需要解码并送显一帧目标画面后继续保持暂停
         let mut paused_seek_preview_pending = false;
+        // 视频主时钟节拍器锚点：(当前基准视频 PTS us, 该帧应显示的单调时钟 ns)
+        let mut v_base_pts_us: Option<i64> = None;
+        let mut v_base_mono_ns: Option<i64> = None;
+        // 回前台「视频追音频」连续对齐计数：连续落在容差内则切回前台「音频追视频」
+        let mut fg_aligned_rounds: u32 = 0;
 
         // 用于在 EOS 驻留 / 暂停期间响应停止与 seek 的小睡眠
         while !stop.load(Ordering::Relaxed) {
@@ -445,9 +448,11 @@ fn decode_loop(
             }
 
             if let Some(target_us) = target_seek {
-                // 通知数据源当前有 seek 发生，立即唤醒阻塞在旧偏移 readAt 的读取
+                // 通知数据源当前有 seek 发生，立即唤醒阻塞在旧偏移 readAt 的读取。
+                // 注意：priority_offset 的单位是「文件字节偏移」，不能填微秒时间戳（曾把 target_us 写进去，
+                // 导致 73s 的 seek 把下载器指到 73MB 字节处白下，而真实字节偏移在 300MB 处无人拉）。
+                // 真实字节偏移由随后的 extractor seekTo → ds_read_at(off) 精确上报并触发安全让位。
                 buffer.bump_seek_gen();
-                buffer.set_priority_offset(target_us as u64);
                 // 若在暂停态预览，不标记为 ended
                 const SEEK_TO_PREVIOUS_SYNC: i32 = 0;
                 const SEEK_TO_CLOSEST_SYNC: i32 = 2;
@@ -489,10 +494,14 @@ fn decode_loop(
                     }
                     input_done = false;
                     eos_rendered = false;
-                    first_pts = None;
-                    start_instant = None;
                     seek_drop_until_us = if target_us > 0 { Some(target_us) } else { None };
+                    v_base_pts_us = None;
+                    v_base_mono_ns = None;
+                    fg_aligned_rounds = 0;
                     controls.last_pts_us.store(target_us, Ordering::Relaxed);
+                    if let Some(ref c) = clock {
+                        c.set_video_target(target_us.max(0));
+                    }
                     last_seek_serial = controls.seek_serial.load(Ordering::SeqCst);
                     if controls.is_paused() {
                         paused_seek_preview_pending = true;
@@ -516,8 +525,8 @@ fn decode_loop(
             // ---- 2. 已播完（EOS 已送显）：原地驻留，等待 seek / stop ----
             if eos_rendered {
                 std::thread::sleep(Duration::from_millis(50));
-                first_pts = None;
-                start_instant = None;
+                v_base_pts_us = None;
+                v_base_mono_ns = None;
                 continue;
             }
 
@@ -528,8 +537,8 @@ fn decode_loop(
                     seeking_flush_needed = false;
                 }
                 std::thread::sleep(Duration::from_millis(20));
-                first_pts = None;
-                start_instant = None;
+                v_base_pts_us = None;
+                v_base_mono_ns = None;
                 continue;
             }
 
@@ -605,18 +614,13 @@ fn decode_loop(
             }
             stat_pending = pending_sample.is_some() as usize;
 
-            // ---- 5. 取输出并交给 SurfaceFlinger 按时间戳上屏（释放解码线程立即继续喂输入）----
-            let audio_pos_opt = clock
-                .as_ref()
-                .filter(|c| !c.is_dead() && !c.is_paused())
-                .map(|c| c.position_us())
-                .filter(|&p| {
-                    let dur_us = controls.duration_us.load(Ordering::Relaxed);
-                    p > 0 && (dur_us <= 0 || p <= dur_us + 2_000_000)
-                });
-            let audio_anchor = audio_pos_opt;
-            let mono_at_loop = monotonic_nanos();
-
+            // ---- 5. 取输出并送显 ----
+            // 两种主从模式：
+            //   A. 前台「音频追视频」（clock.is_video_master() && !clock.is_fg_catchup()）：
+            //      视频自带帧率节拍器平滑推进（绝不因落后音频而丢帧！），视频 PTS 实时写入 clock.set_video_target，
+            //      音频回调据此对 PCM 精确门控追画面。
+            //   B. 音频时钟模式（后台纯听音频；或刚回前台 fg_catchup=true 时）：
+            //      视频以音频时钟为准 seek 到音频位置并丢帧快速追齐；连续对齐后切回模式 A（「音频追视频」）。
             for _ in 0..32 {
                 match codec.dequeue_output_buffer(Duration::from_micros(if fed_this_round == 0 { 2000 } else { 0 })) {
                     Ok(DequeuedOutputBufferInfoResult::Buffer(buf)) => {
@@ -632,6 +636,9 @@ fn decode_loop(
                                 continue;
                             }
                             seek_drop_until_us = None;
+                            // seek 落点已就绪：节拍器从落点重新起锚，避免按旧锚点快进
+                            v_base_pts_us = Some(pts_us.max(target));
+                            v_base_mono_ns = Some(monotonic_nanos());
                         }
 
                         if eos {
@@ -654,6 +661,9 @@ fn decode_loop(
                             codec.release_output_buffer(buf, true).ok();
                             if pts_us >= 0 {
                                 controls.last_pts_us.store(pts_us, Ordering::Relaxed);
+                                if let Some(ref c) = clock {
+                                    c.set_video_target(pts_us);
+                                }
                             }
                             paused_seek_preview_pending = false;
                             break;
@@ -665,7 +675,12 @@ fn decode_loop(
                             codec.release_output_buffer(buf, true).ok();
                             if pts_us >= 0 {
                                 controls.last_pts_us.store(pts_us, Ordering::Relaxed);
+                                if let Some(ref c) = clock {
+                                    c.set_video_target(pts_us);
+                                }
                             }
+                            v_base_pts_us = Some(pts_us.max(0));
+                            v_base_mono_ns = Some(monotonic_nanos());
                             if let Some(cb) = on_first_frame.take() {
                                 cb();
                             }
@@ -676,72 +691,163 @@ fn decode_loop(
                             continue;
                         }
 
-                        if let Some(audio_base) = audio_anchor {
-                            // 精睡到音频时钟追上本帧 PTS 前 4ms（单次最多睡 45ms，避免长 GOp 帧阻塞 seek 响应）；
-                            // 未睡完的部分由外层下一轮继续接管同一帧？不：直接睡满（上限 120ms，绝大多数帧间隔仅 33ms），
-                            // 确保严格按音频节奏逐帧出，绝不 2.5x 快进。
-                                let target_ns = mono_at_loop + (pts_us - audio_base).max(0) * 1000;
-                            let now_ns = monotonic_nanos();
-                            let mut wait_ns = target_ns - now_ns - 4_000_000;
-                            while wait_ns > 0 {
-                                // 分段睡眠，每段检查是否收到 seek 或暂停，保证交互灵敏
-                                let chunk_ns = wait_ns.min(15_000_000);
-                                std::thread::sleep(Duration::from_nanos(chunk_ns as u64));
-                                if stop.load(Ordering::Relaxed) || controls.is_paused() || controls.has_pending_seek() {
-                                    // 收到 seek / 暂停 / 停止信号立即中断睡眠，交由主循环顶部处理
-                                    break;
-                                }
-                                let rem = target_ns - monotonic_nanos() - 4_000_000;
-                                if rem <= 0 { break; }
-                                wait_ns = rem;
-                            }
+                        // 重新判断当前帧是否处于前台「音频追视频」模式
+                        let vm_mode = clock
+                            .as_ref()
+                            .map(|c| !c.is_dead() && c.is_video_master() && !c.is_fg_catchup())
+                            .unwrap_or(false);
 
-                            let cur_audio = clock
-                                .as_ref()
-                                .map(|c| c.position_us())
-                                .unwrap_or(audio_base);
-                            let cur_diff_us = pts_us - cur_audio;
+                        if !vm_mode {
+                            // ===== 模式 B：音频时钟驱动（含回前台追赶音频） =====
+                            if let Some(ref c) = clock {
+                                if !c.is_dead() && !c.is_paused() {
+                                    let target_ns_audio = monotonic_nanos() + (pts_us - c.audio_position_us()).max(0) * 1000;
+                                    let mut now_ns = monotonic_nanos();
+                                    // 单次最多睡到 80ms，避免超界 PTS 卡死交互
+                                    let mut wait_ns = (target_ns_audio - now_ns - 4_000_000).min(80_000_000);
+                                    while wait_ns > 0 {
+                                        let chunk_ns = wait_ns.min(15_000_000);
+                                        std::thread::sleep(Duration::from_nanos(chunk_ns as u64));
+                                        if stop.load(Ordering::Relaxed) || controls.is_paused() || controls.has_pending_seek() {
+                                            break;
+                                        }
+                                        now_ns = monotonic_nanos();
+                                        let rem = target_ns_audio - now_ns - 4_000_000;
+                                        if rem <= 0 { break; }
+                                        wait_ns = rem.min(80_000_000);
+                                    }
 
-                            // 落后音频 >120ms 才丢帧追赶（非每帧连丢：连续丢满 6 帧强制送 1 帧防止定格）
-                            if cur_diff_us < -120_000 && avsync_stat_cnt < 6 {
-                                codec.release_output_buffer(buf, false).ok();
-                                stat_drop += 1;
-                                avsync_stat_cnt += 1;
-                                continue;
-                            }
-                            avsync_stat_cnt = 0;
-                            codec.release_output_buffer(buf, true).ok();
-                            stat_render += 1;
-                            avsync_tick += 1;
-                            if pts_us >= 0 {
-                                controls.last_pts_us.store(pts_us, Ordering::Relaxed);
-                            }
-                            if avsync_tick % 300 == 0 {
-                                crate::mxprobe::log_public(&format!(
-                                    "[AVSync] video_pts={}ms audio_pos={}ms diff={}ms",
-                                    pts_us / 1000, cur_audio / 1000, cur_diff_us / 1000
-                                ));
-                            }
-                            // 送出这帧后本轮先回到循环顶部继续喂输入，保持流水线满载
-                            break;
-                        } else {
-                            if first_pts.is_none() {
-                                first_pts = Some(pts_us);
-                                start_instant = Some(Instant::now());
-                            } else if let (Some(base_pts), Some(start_t)) = (first_pts, start_instant) {
-                                let target_elapsed_us = pts_us - base_pts;
-                                let actual_elapsed_us = start_t.elapsed().as_micros() as i64;
-                                if target_elapsed_us - actual_elapsed_us > 5_000 {
-                                    std::thread::sleep(Duration::from_micros(((target_elapsed_us - actual_elapsed_us - 3_000) as u64).min(80_000)));
+                                    let cur_audio = c.audio_position_us();
+                                    let diff_us = pts_us - cur_audio;
+                                    // 回前台视频追音频：落后音频 >120ms 时丢帧追赶（最多连续 8 帧强制送 1 帧）
+                                    if diff_us < -120_000 && avsync_stat_cnt < 8 {
+                                        codec.release_output_buffer(buf, false).ok();
+                                        stat_drop += 1;
+                                        avsync_stat_cnt += 1;
+                                        continue;
+                                    }
+                                    avsync_stat_cnt = 0;
+                                    codec.release_output_buffer(buf, true).ok();
+                                    stat_render += 1;
+                                    if pts_us >= 0 {
+                                        controls.last_pts_us.store(pts_us, Ordering::Relaxed);
+                                        c.set_video_target(pts_us);
+                                    }
+
+                                    // 若正处于回前台追赶阶段：连续 3 次采样偏差在 ±100ms 内 → 对齐完成，交棒给「音频追视频」
+                                    if c.is_fg_catchup() && !controls.is_paused() {
+                                        if diff_us.abs() <= 100_000 {
+                                            fg_aligned_rounds += 1;
+                                        } else {
+                                            fg_aligned_rounds = 0;
+                                        }
+                                        if fg_aligned_rounds >= 3 {
+                                            fg_aligned_rounds = 0;
+                                            // 交棒前把音频时钟也锚到画面位置，消除细微偏移
+                                            c.set_video_target(pts_us.max(0));
+                                            c.set_fg_catchup(false);
+                                            c.set_video_master(true);
+                                            v_base_pts_us = Some(pts_us.max(0));
+                                            v_base_mono_ns = Some(monotonic_nanos());
+                                            crate::mxprobe::log_public(&format!(
+                                                "[AVSync] 回前台视频追音频已对齐 (pts={}ms audio={}ms diff={}ms) → 切回前台音频追视频",
+                                                pts_us / 1000, cur_audio / 1000, diff_us / 1000
+                                            ));
+                                        }
+                                    }
+                                    avsync_tick += 1;
+                                    if avsync_tick % 300 == 0 {
+                                        crate::mxprobe::log_public(&format!(
+                                            "[AVSync] (音频主时钟/追赶) video_pts={}ms audio_pos={}ms diff={}ms",
+                                            pts_us / 1000, cur_audio / 1000, diff_us / 1000
+                                        ));
+                                    }
+                                } else {
+                                    // 暂停时由外层暂停分支接管，这里兜底直接释放不显示
+                                    codec.release_output_buffer(buf, false).ok();
                                 }
-                            }
-                            codec.release_output_buffer(buf, true).ok();
-                            stat_render += 1;
-                            if pts_us >= 0 {
+                            } else {
+                                // 无音频时钟：用内部节拍器
+                                if v_base_pts_us.is_none() || v_base_mono_ns.is_none() {
+                                    v_base_pts_us = Some(pts_us.max(0));
+                                    v_base_mono_ns = Some(monotonic_nanos());
+                                }
+                                let cur_bp = v_base_pts_us.unwrap_or(pts_us);
+                                let cur_bm = v_base_mono_ns.unwrap_or_else(monotonic_nanos);
+                                let due_ns = cur_bm + (pts_us - cur_bp).max(0) * 1000;
+                                let mut wait_ns = due_ns - monotonic_nanos() - 3_000_000;
+                                while wait_ns > 0 {
+                                    let chunk_ns = wait_ns.min(15_000_000);
+                                    std::thread::sleep(Duration::from_nanos(chunk_ns as u64));
+                                    if stop.load(Ordering::Relaxed) || controls.is_paused() || controls.has_pending_seek() {
+                                        break;
+                                    }
+                                    wait_ns = due_ns - monotonic_nanos() - 3_000_000;
+                                }
+                                codec.release_output_buffer(buf, true).ok();
+                                stat_render += 1;
                                 controls.last_pts_us.store(pts_us, Ordering::Relaxed);
                             }
                             break;
                         }
+
+                        // ===== 模式 A：前台「音频追视频」—— 视频为主时钟，绝不因落后音频丢帧 =====
+                        let now_mono = monotonic_nanos();
+                        let (base_pts, base_mono) = match (v_base_pts_us, v_base_mono_ns) {
+                            (Some(bp), Some(bm)) => (bp, bm),
+                            _ => {
+                                v_base_pts_us = Some(pts_us.max(0));
+                                v_base_mono_ns = Some(now_mono);
+                                (pts_us.max(0), now_mono)
+                            }
+                        };
+                        // 按帧间隔在目标时间送显；若下载断粮导致本帧比节拍晚到 >80ms，重置节拍器锚点从当前帧重新平滑走
+                        // （下载断粮时视频停在当前帧，音频门控跟着停，声音绝不跑前面去）
+                        if pts_us - base_pts > 2_000_000 || (base_mono - now_mono) > 2_000_000_000 {
+                            v_base_pts_us = Some(pts_us.max(0));
+                            v_base_mono_ns = Some(now_mono);
+                        } else if now_mono - (base_mono + (pts_us - base_pts) * 1000) > 80_000_000 {
+                            v_base_pts_us = Some(pts_us.max(0));
+                            v_base_mono_ns = Some(now_mono);
+                        }
+                        let cur_bp = v_base_pts_us.unwrap_or(pts_us);
+                        let cur_bm = v_base_mono_ns.unwrap_or(now_mono);
+                        let due_ns = cur_bm + (pts_us - cur_bp).max(0) * 1000;
+                        let mut wait_ns = due_ns - monotonic_nanos() - 3_000_000;
+                        while wait_ns > 0 {
+                            let chunk_ns = wait_ns.min(15_000_000);
+                            std::thread::sleep(Duration::from_nanos(chunk_ns as u64));
+                            if stop.load(Ordering::Relaxed) || controls.is_paused() || controls.has_pending_seek() {
+                                break;
+                            }
+                            wait_ns = due_ns - monotonic_nanos() - 3_000_000;
+                        }
+
+                        if stop.load(Ordering::Relaxed) || controls.is_paused() || controls.has_pending_seek() {
+                            // 收到暂停/seek：交回主循环重新决策（此帧未送显直接丢弃释放不影响因 seek 重来）
+                            codec.release_output_buffer(buf, false).ok();
+                            break;
+                        }
+
+                        codec.release_output_buffer(buf, true).ok();
+                        stat_render += 1;
+                        avsync_stat_cnt = 0;
+                        if pts_us >= 0 {
+                            controls.last_pts_us.store(pts_us, Ordering::Relaxed);
+                            if let Some(ref c) = clock {
+                                c.set_video_target(pts_us);
+                            }
+                        }
+                        avsync_tick += 1;
+                        if avsync_tick % 300 == 0 {
+                            let ap = clock.as_ref().map(|c| c.true_audio_pos_us()).unwrap_or(pts_us);
+                            crate::mxprobe::log_public(&format!(
+                                "[AVSync] (前台音频追视频) video_pts={}ms audio_pos={}ms diff={}ms",
+                                pts_us / 1000, ap / 1000, (pts_us - ap) / 1000
+                            ));
+                        }
+                        // 送出这帧后本轮先回到循环顶部继续喂输入，保持流水线满载
+                        break;
                     }
                     Ok(DequeuedOutputBufferInfoResult::OutputFormatChanged) => {}
                     Ok(DequeuedOutputBufferInfoResult::OutputBuffersChanged) => {}
