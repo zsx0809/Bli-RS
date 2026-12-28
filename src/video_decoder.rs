@@ -157,6 +157,9 @@ impl Controls {
     pub fn has_ended(&self) -> bool {
         self.ended.load(Ordering::SeqCst)
     }
+    fn has_pending_seek(&self) -> bool {
+        self.seek_target_us.lock().map(|t| t.is_some()).unwrap_or(false)
+    }
     pub fn seek_serial(&self) -> u64 {
         self.seek_serial.load(Ordering::Relaxed)
     }
@@ -401,8 +404,6 @@ fn decode_loop(
         let mut stat_render: u32 = 0;
         let mut stat_drop: u32 = 0;
         let mut stat_pending = 0usize;
-        // 严重落后自愈：持续落后音频 >2.5s 达 3 次检测周期（约 2.4s），自动执行一次软 seek 对齐音频进度
-        let mut severe_lag_ticks: u32 = 0;
         // 暂停期间执行了 seek：标记需要解码并送显一帧目标画面后继续保持暂停
         let mut paused_seek_preview_pending = false;
 
@@ -423,19 +424,11 @@ fn decode_loop(
                     } else {
                         severe_lag_ticks = 0;
                     }
-                    if severe_lag_ticks >= 1 && lag_ms > 2000 {
-                        // 让下一轮第 1 步 seek 处理执行到音频当前位置（仅视频追音频，不影响音频连续性）
-                        crate::mxprobe::log_public(&format!(
-                            "[AVSync] 视频严重落后音频 {}ms，触发自动对齐 seek 恢复画面流畅",
-                            lag_ms
-                        ));
-                        controls.request_seek(audio_now);
-                        severe_lag_ticks = 0;
-                    }
+
                 }
                 crate::mxprobe::log_public(&format!(
                     "[AVStat] 近2s 喂入={} 解码出={} 送显={} 丢弃={} 暂存={} in_done={} audio_pos={}ms v_pts={}ms",
-                    stat_in, stat_out, stat_render, stat_drop, pending_sample.is_some() as usize + stat_pending, input_done, audio_now / 1000, last_pts / 1000
+                    stat_in, stat_out, stat_render, stat_drop, stat_pending, input_done, audio_now / 1000, last_pts / 1000
                 ));
                 stat_sec_at = Instant::now();
                 stat_in = 0;
@@ -694,62 +687,62 @@ fn decode_loop(
                         }
 
                         if let Some(audio_base) = audio_anchor {
-                            // 用进入本轮循环时的 audio_pos 快照外推当前单调时刻：
-                            // present_time = mono_at_loop + max(0, pts_us - audio_base)
-                            // SurfaceFlinger 会精确把该帧排在对应 VSync 显示，解码线程无需 sleep！
-                            let now_ns = monotonic_nanos();
-                            let target_ns = mono_at_loop + (((pts_us - audio_base).max(0)).min(150_000) as i64) * 1000;
-                            let cur_diff_us = pts_us - (audio_base + (now_ns - mono_at_loop) / 1000);
                             avsync_tick += 1;
+                            // 精睡到音频时钟追上本帧 PTS 前 4ms（单次最多睡 45ms，避免长 GOp 帧阻塞 seek 响应）；
+                            // 未睡完的部分由外层下一轮继续接管同一帧？不：直接睡满（上限 120ms，绝大多数帧间隔仅 33ms），
+                            // 确保严格按音频节奏逐帧出，绝不 2.5x 快进。
+                                let target_ns = mono_at_loop + (pts_us - audio_base).max(0) * 1000;
+                            let now_ns = monotonic_nanos();
+                            let mut wait_ns = target_ns - now_ns - 4_000_000;
+                            while wait_ns > 0 {
+                                // 分段睡眠，每段检查是否收到 seek 或暂停，保证交互灵敏
+                                let chunk_ns = wait_ns.min(15_000_000);
+                                std::thread::sleep(Duration::from_nanos(chunk_ns as u64));
+                                if stop.load(Ordering::Relaxed) || controls.is_paused() || controls.has_pending_seek() {
+                                    // 若有 seek 在 take_seek 中被取走，需要放回：这里改用非破坏 peek
+                                    break;
+                                }
+                                let rem = target_ns - monotonic_nanos() - 4_000_000;
+                                if rem <= 0 { break; }
+                                wait_ns = rem;
+                            }
 
-                            // 落后音频超过 120ms 才丢帧追平（非关键帧优先丢，关键帧也最多连丢 3 帧后强制送 1 帧，
-                            // 确保画面持续有更新不会定格卡死）
-                            let force_keep = avsync_stat_cnt >= 3;
-                            if cur_diff_us < -120_000 && !force_keep {
+                            let cur_audio = clock
+                                .as_ref()
+                                .map(|c| c.position_us())
+                                .unwrap_or(audio_base);
+                            let cur_diff_us = pts_us - cur_audio;
+
+                            // 落后音频 >120ms 才丢帧追赶（非每帧连丢：连续丢满 6 帧强制送 1 帧防止定格）
+                            if cur_diff_us < -120_000 && avsync_stat_cnt < 6 {
                                 codec.release_output_buffer(buf, false).ok();
                                 stat_drop += 1;
                                 avsync_stat_cnt += 1;
                                 continue;
                             }
                             avsync_stat_cnt = 0;
-                            codec
-                                .release_output_buffer_at_time(buf, target_ns.max(now_ns))
-                                .ok();
+                            codec.release_output_buffer(buf, true).ok();
                             stat_render += 1;
                             if pts_us >= 0 {
                                 controls.last_pts_us.store(pts_us, Ordering::Relaxed);
                             }
-                            if avsync_tick % 90 == 0 {
+                            if avsync_tick % 60 == 0 {
                                 crate::mxprobe::log_public(&format!(
                                     "[AVSync] video_pts={}ms audio_pos={}ms diff={}ms",
-                                    pts_us / 1000,
-                                    audio_base / 1000,
-                                    cur_diff_us / 1000
+                                    pts_us / 1000, cur_audio / 1000, cur_diff_us / 1000
                                 ));
                             }
+                            // 送出这帧后本轮先回到循环顶部继续喂输入，保持流水线满载
+                            break;
                         } else {
-                            // 无音频时钟：按内部单调时钟节流送显，最多每轮送 1 帧
                             if first_pts.is_none() {
                                 first_pts = Some(pts_us);
                                 start_instant = Some(Instant::now());
                             } else if let (Some(base_pts), Some(start_t)) = (first_pts, start_instant) {
                                 let target_elapsed_us = pts_us - base_pts;
                                 let actual_elapsed_us = start_t.elapsed().as_micros() as i64;
-                                if target_elapsed_us > actual_elapsed_us {
-                                    // 还未到播放时刻：暂缓送显（放回 codec 下一轮再取），但只保留少量积压
-                                    // 通过 drop 不 release 持有 buffer 会耗尽 surface 输出队列导致解码器停转，
-                                    // 因此这里同样用 release_output_buffer_at_time 交给系统排队！
-                                    codec
-                                        .release_output_buffer_at_time(
-                                            buf,
-                                            monotonic_nanos() + (target_elapsed_us - actual_elapsed_us) * 1000,
-                                        )
-                                        .ok();
-                                    stat_render += 1;
-                                    if pts_us >= 0 {
-                                        controls.last_pts_us.store(pts_us, Ordering::Relaxed);
-                                    }
-                                    continue;
+                                if target_elapsed_us - actual_elapsed_us > 5_000 {
+                                    std::thread::sleep(Duration::from_micros(((target_elapsed_us - actual_elapsed_us - 3_000) as u64).min(80_000)));
                                 }
                             }
                             codec.release_output_buffer(buf, true).ok();
@@ -757,6 +750,7 @@ fn decode_loop(
                             if pts_us >= 0 {
                                 controls.last_pts_us.store(pts_us, Ordering::Relaxed);
                             }
+                            break;
                         }
                     }
                     Ok(DequeuedOutputBufferInfoResult::OutputFormatChanged) => {}
