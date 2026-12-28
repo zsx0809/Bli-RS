@@ -840,7 +840,7 @@ fn decode_loop(
                         }
                         avsync_tick += 1;
                         if avsync_tick % 300 == 0 {
-                            let ap = clock.as_ref().map(|c| c.audio_position_us()).unwrap_or(pts_us);
+                            let ap = clock.as_ref().map(|c| c.true_audio_pos_us()).unwrap_or(pts_us);
                             crate::mxprobe::log_public(&format!(
                                 "[AVSync] (前台音频追视频) video_pts={}ms audio_pos={}ms diff={}ms",
                                 pts_us / 1000, ap / 1000, (pts_us - ap) / 1000
