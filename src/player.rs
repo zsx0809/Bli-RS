@@ -12,7 +12,7 @@ use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::Mutex;
-use slint::{Image, Model, ModelRc, Rgba8Pixel, SharedPixelBuffer, VecModel};
+use slint::{ComponentHandle, Image, Model, ModelRc, Rgba8Pixel, SharedPixelBuffer, VecModel};
 
 use crate::{AppWindow, CommentItemData, RelatedVideoData};
 
@@ -765,20 +765,21 @@ fn spawn_related_load_for_current(client: bli_protocol::BiliClient, bvid: String
                 *g = raw_rel.clone();
             }
             if let Some(ui_w) = crate::login::global_window() {
-                let ui_list: Vec<RelatedVideoData> = raw_rel
-                    .into_iter()
-                    .map(|r| RelatedVideoData {
-                        bvid: r.bvid.as_str().into(),
-                        title: r.title.as_str().into(),
-                        author: r.author.as_str().into(),
-                        views: r.views.as_str().into(),
-                        danmaku: r.danmaku.as_str().into(),
-                        duration: r.duration.as_str().into(),
-                        cover: Image::default(),
-                        cover_url: r.cover_url.as_str().into(),
-                    })
-                    .collect();
+                let raw_for_ui = raw_rel;
                 let _ = ui_w.upgrade_in_event_loop(move |ui| {
+                    let ui_list: Vec<RelatedVideoData> = raw_for_ui
+                        .into_iter()
+                        .map(|r| RelatedVideoData {
+                            bvid: r.bvid.as_str().into(),
+                            title: r.title.as_str().into(),
+                            author: r.author.as_str().into(),
+                            views: r.views.as_str().into(),
+                            danmaku: r.danmaku.as_str().into(),
+                            duration: r.duration.as_str().into(),
+                            cover: Image::default(),
+                            cover_url: r.cover_url.as_str().into(),
+                        })
+                        .collect();
                     ui.set_related_videos(ModelRc::new(VecModel::from(ui_list)));
                 });
             }
