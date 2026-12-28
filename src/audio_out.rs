@@ -82,6 +82,7 @@ pub struct PlayClock {
     played_bytes: AtomicU64,
     stream_ptr: AtomicU64, // 非 0 时可直接在 position_us() 按需拉取最新硬件时间戳
     last_ts_query_ns: AtomicI64,
+    anchor_mono_ns: AtomicI64,
     hw_frames: AtomicI64,
     hw_time_ns: AtomicI64,
     hw_base: AtomicI64,
@@ -117,6 +118,7 @@ impl PlayClock {
             played_bytes: AtomicU64::new(0),
             stream_ptr: AtomicU64::new(0),
             last_ts_query_ns: AtomicI64::new(0),
+            anchor_mono_ns: AtomicI64::new(0),
             hw_frames: AtomicI64::new(-1),
             hw_time_ns: AtomicI64::new(0),
             hw_base: AtomicI64::new(0),
@@ -135,16 +137,28 @@ impl PlayClock {
         if self.dead.load(Ordering::Relaxed) {
             return -1;
         }
+        let base = self.base_pts_us.load(Ordering::Relaxed);
+        let now_ns = monotonic_nanos();
 
-        // 按需主动查询 AAudio 硬件时间戳（最多每 20ms 查一次）：
-        // 媒体缓冲模式下回调周期可能长达 0.5s（burst=24000），若只在回调里刷新，
-        // 加上外推封顶，时钟就会「卡死数百毫秒再猛跳数百毫秒」呈锯齿波，把视频同步逼成反复丢帧。
-        let now_ns_pre = monotonic_nanos();
-        let last_q = self.last_ts_query_ns.load(Ordering::Relaxed);
-        if !self.paused.load(Ordering::Relaxed) && now_ns_pre - last_q >= 20_000_000 {
-            self.last_ts_query_ns.store(now_ns_pre, Ordering::Relaxed);
-            let sp = self.stream_ptr.load(Ordering::Relaxed) as usize as *mut ffi::AAudioStream;
-            if !sp.is_null() {
+        if self.paused.load(Ordering::Relaxed) {
+            return base;
+        }
+
+        let anchor = self.anchor_mono_ns.load(Ordering::Relaxed);
+        let mono_est_us = if anchor > 0 && now_ns >= anchor {
+            base + ((now_ns - anchor) / 1000) as i64
+        } else {
+            base
+        };
+
+        // 纯单调时钟锚点为主时钟（严格 1.0x 平滑连续，绝不受回调块大小/欠载补零造成锯齿），
+        // 硬件 getTimestamp 仅作慢漂校准（差值超过 150ms 才软纠偏，且每次最多拉回一半避免突跳）。
+        let sp = self.stream_ptr.load(Ordering::Relaxed) as usize as *mut ffi::AAudioStream;
+        if !sp.is_null() {
+            let last_q = self.last_ts_query_ns.load(Ordering::Relaxed);
+            if now_ns - last_q >= 40_000_000 {
+                self.last_ts_query_ns.store(now_ns, Ordering::Relaxed);
+                let hw_base = self.hw_base.load(Ordering::Relaxed);
                 unsafe {
                     let mut frame_pos: i64 = -1;
                     let mut ts_ns: i64 = 0;
@@ -152,70 +166,36 @@ impl PlayClock {
                         == ffi::AAUDIO_OK as i32
                         && frame_pos >= 0
                     {
-                        let prev_hw = self.hw_frames.load(Ordering::Relaxed);
-                        if prev_hw < 0 || frame_pos >= prev_hw {
-                            self.hw_frames.store(frame_pos, Ordering::Relaxed);
-                            self.hw_time_ns.store(ts_ns, Ordering::Relaxed);
+                        if hw_base == 0 && self.hw_base.load(Ordering::Relaxed) == 0 {
+                            // 首次拿到有效硬件位置时锚定
+                            self.hw_base.store(frame_pos.max(1), Ordering::Relaxed);
+                        } else {
+                            let sr = self.sample_rate.load(Ordering::Relaxed).max(1);
+                            let extra_ns = ((now_ns - ts_ns).max(0)).min(80_000_000);
+                            let extra_frames = (extra_ns * sr / 1_000_000_000) as i64;
+                            let hw_real_frames = (frame_pos + extra_frames - hw_base).max(0);
+                            let hw_us = base + (hw_real_frames * 1_000_000 / sr);
+                            let drift_us = mono_est_us - hw_us;
+                            // 漂移超过 200ms 才做硬对齐（如欠载几秒后），小漂移完全信任平滑单调时钟
+                            if drift_us.abs() > 200_000 {
+                                self.anchor_mono_ns.store(now_ns - (drift_us / 2) * 1000, Ordering::Relaxed);
+                            }
                         }
                     }
                 }
             }
         }
-
-        let base = self.base_pts_us.load(Ordering::Relaxed);
-        let fb = self.frame_bytes.load(Ordering::Relaxed).max(1);
-        let sr = self.sample_rate.load(Ordering::Relaxed).max(1);
-
-        let hw = self.hw_frames.load(Ordering::Relaxed);
-        if hw >= 0 {
-            let hw_base = self.hw_base.load(Ordering::Relaxed);
-            let silence = self.silence_frames.load(Ordering::Relaxed);
-            let silence_base = self.silence_base.load(Ordering::Relaxed);
-            let hw_ts_ns = self.hw_time_ns.load(Ordering::Relaxed);
-
-            let extra_frames = if !self.paused.load(Ordering::Relaxed) && hw_ts_ns > 0 {
-                let now_ns = monotonic_nanos();
-                let elapsed_ns = (now_ns - hw_ts_ns).max(0);
-                // 线性外推不再用 100ms 硬封顶（否则回调间隔 >100ms 时时钟必然冻结成锯齿）；
-                // 只设 2s 宽防呆上限防止异常时间戳污染。
-                let capped_ns = elapsed_ns.min(2_000_000_000);
-                (capped_ns as f64 * sr as f64 / 1_000_000_000.0) as i64
-            } else {
-                0
-            };
-
-            let real = (((hw + extra_frames) - hw_base) - (silence - silence_base)).max(0);
-            return base + (real as f64 / sr as f64 * 1_000_000.0) as i64;
-        }
-
-        let played = self.played_bytes.load(Ordering::Relaxed);
-        let frames = played / fb;
-        let raw_us = (frames as f64 / sr as f64 * 1_000_000.0) as i64;
-        let safe_us = (raw_us - 30_000).max(0);
-        base + safe_us
-    }
-
-    fn refresh_hw_frames(&self, frames: i64, time_ns: i64) {
-        self.hw_frames.store(frames, Ordering::Relaxed);
-        self.hw_time_ns.store(time_ns, Ordering::Relaxed);
-    }
-
-    fn note_silence(&self, bytes: u64) {
-        let fb = self.frame_bytes.load(Ordering::Relaxed).max(1);
-        self.silence_frames
-            .fetch_add((bytes / fb) as i64, Ordering::Relaxed);
+        mono_est_us
     }
 
     pub fn set_format(&self, sample_rate: u32, channel_count: u32, bytes_per_sample: u64) {
         self.sample_rate.store(sample_rate as u64, Ordering::Relaxed);
-        self.frame_bytes.store(
-            (channel_count as u64) * bytes_per_sample,
-            Ordering::Relaxed,
-        );
+        self.frame_bytes.store((channel_count as u64) * bytes_per_sample, Ordering::Relaxed);
     }
 
     pub fn set_base_pts(&self, pts_us: i64) {
         self.base_pts_us.store(pts_us, Ordering::Relaxed);
+        self.anchor_mono_ns.store(monotonic_nanos(), Ordering::Relaxed);
     }
 
     pub fn note_written(&self, bytes: u64, pts_us: i64) {
@@ -228,18 +208,14 @@ impl PlayClock {
     }
 
     pub fn reseek_to(&self, base_pts_us: i64) {
-        let hw = self.hw_frames.load(Ordering::Relaxed);
-        let silence = self.silence_frames.load(Ordering::Relaxed);
-        if hw >= 0 {
-            self.hw_base.store(hw, Ordering::Relaxed);
-        }
+        self.hw_base.store(0, Ordering::Relaxed);
         self.hw_time_ns.store(0, Ordering::Relaxed);
-        self.silence_base.store(silence, Ordering::Relaxed);
-
+        self.silence_base.store(0, Ordering::Relaxed);
         self.played_bytes.store(0, Ordering::Relaxed);
         self.written_bytes.store(0, Ordering::Relaxed);
         self.last_pts_us.store(base_pts_us, Ordering::Relaxed);
         self.base_pts_us.store(base_pts_us, Ordering::Relaxed);
+        self.anchor_mono_ns.store(monotonic_nanos(), Ordering::Relaxed);
     }
 
     pub fn sample_rate(&self) -> u64 {
@@ -248,18 +224,18 @@ impl PlayClock {
 
     pub fn set_paused(&self, p: bool) {
         let was = self.paused.swap(p, Ordering::Relaxed);
-        // 从暂停恢复播放的瞬间重新锚定硬件帧基准！
-        // 暂停期间回调仍在跑，AAudio 硬件帧计数 hw_frames 与回调实际填写的静音字节数
-        // 可能产生数秒偏差（实测首帧 pts=0ms 时 audio_pos 已虚高到 3779ms）。
-        // 重锚定后 hw - hw_base 与 silence - silence_base 同起点，音频时钟从 base_pts_us 严格起走。
-        if was && !p {
-            let hw = self.hw_frames.load(Ordering::Relaxed);
-            if hw >= 0 {
-                self.hw_base.store(hw, Ordering::Relaxed);
+        if p {
+            // 进入暂停：冻结 base_pts_us 为当前时刻，清锚点
+            if !was {
+                let cur = self.position_us();
+                self.base_pts_us.store(cur.max(0), Ordering::Relaxed);
+                self.anchor_mono_ns.store(0, Ordering::Relaxed);
             }
-            self.hw_time_ns.store(0, Ordering::Relaxed);
-            self.silence_base
-                .store(self.silence_frames.load(Ordering::Relaxed), Ordering::Relaxed);
+        } else {
+            // 恢复播放：重新以当前墙钟起锚，硬件基准清零重锚
+            self.hw_base.store(0, Ordering::Relaxed);
+            self.last_ts_query_ns.store(0, Ordering::Relaxed);
+            self.anchor_mono_ns.store(monotonic_nanos(), Ordering::Relaxed);
         }
     }
 
@@ -400,6 +376,9 @@ impl AudioOutput {
                 builder,
                 sample_rate as i32,
             );
+            // 强制每次数据回调固定 20ms（sr/50 帧）：
+            // 不指定时共享媒体模式系统可能一次索要 24000 帧（0.5 秒！），导致声卡爆发式消费/停顿。
+            ffi::AAudioStreamBuilder_setFramesPerDataCallback(builder, (sample_rate as i32) / 50);
             ffi::AAudioStreamBuilder_setDataCallback(
                 builder,
                 Some(audio_data_cb),
@@ -417,8 +396,9 @@ impl AudioOutput {
 
             // 内部缓冲水位目标 12 个 burst 或至少 250ms（媒体模式更稳健，不触发 2ms 级调度抢死）
             let burst = ffi::AAudioStream_getFramesPerBurst(stream).max(1);
-            let min_250ms_frames = sample_rate as i32 / 4;
-            let target_buf = (burst * 12).max(min_250ms_frames);
+            let _ = burst;
+            // 内部缓冲水位设为 ~200ms（不依赖 burst，因为共享模式下 getFramesPerBurst 可能返回异常大值 24000）
+            let target_buf = sample_rate as i32 / 5;
             ffi::AAudioStream_setBufferSizeInFrames(stream, target_buf);
             let real_buf = ffi::AAudioStream_getBufferSizeInFrames(stream);
             crate::mxprobe::log_public(&format!(

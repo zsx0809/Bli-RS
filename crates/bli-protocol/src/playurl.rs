@@ -61,32 +61,45 @@ impl Track {
     /// `upos-sz-mirrorali.bilivideo.com` 后同样返回 206。多给两条国内线路，
     /// 连播切视频遇到某个节点抽风时秒切备用线路，不再卡在封面。
     pub fn candidate_urls(&self) -> Vec<String> {
-        let mut out: Vec<String> = Vec::new();
+        let mut raw: Vec<String> = Vec::new();
         for u in &self.urls {
-            if u.is_empty() || out.iter().any(|x| x == u) {
-                continue;
+            if !u.is_empty() && !raw.contains(u) {
+                raw.push(u.clone());
             }
-            out.push(u.clone());
         }
-        // 为每个非 bilivideo 主域名的候选补充同源国内镜像
-        let mut extras = Vec::new();
-        for u in &out {
+        // 同源国内镜像（修复旧版 pos+5 漏掉 '/' 拼成 .comupgcxcode 的坏链）
+        let mut mirrors = Vec::new();
+        for u in &raw {
             if !u.contains("bilivideo.com") {
-                for mirror in [
-                    "https://upos-sz-mirrorcosov.bilivideo.com",
-                    "https://upos-sz-mirrorali.bilivideo.com",
-                ] {
-                    if let Some(pos) = u.find(".com/").or_else(|| u.find(".net/")) {
-                        let tail = &u[pos + 5..];
+                if let Some(pos) = u.find(".com/").or_else(|| u.find(".net/")) {
+                    let tail = &u[pos + 4..];
+                    for mirror in [
+                        "https://upos-sz-mirrorcosov.bilivideo.com",
+                        "https://upos-sz-mirrorali.bilivideo.com",
+                        "https://upos-sz-mirrorhw.bilivideo.com",
+                    ] {
                         let cand = format!("{mirror}{tail}");
-                        if !out.contains(&cand) && !extras.contains(&cand) {
-                            extras.push(cand);
+                        if !mirrors.contains(&cand) {
+                            mirrors.push(cand);
                         }
                     }
                 }
             }
         }
-        out.extend(extras);
+        // 优先级：官方国内 bilivideo 直连 > 同源国内镜像 > 其他官方非 akam 备用 > 海外 akam 节点
+        let mut out: Vec<String> = Vec::new();
+        for group in [
+            raw.iter().filter(|u| u.contains("bilivideo.com")).cloned().collect::<Vec<_>>(),
+            mirrors,
+            raw.iter().filter(|u| !u.contains("bilivideo.com") && !u.contains("akamaized.net")).cloned().collect::<Vec<_>>(),
+            raw.iter().filter(|u| u.contains("akamaized.net")).cloned().collect::<Vec<_>>(),
+        ] {
+            for u in group {
+                if !out.contains(&u) {
+                    out.push(u);
+                }
+            }
+        }
         out
     }
 
