@@ -243,7 +243,10 @@ impl PlayClock {
         }
         let base = self.base_pts_us.load(Ordering::Relaxed);
         if self.paused.load(Ordering::Relaxed) {
-            // 暂停时返回最后冻结的位置
+            // 暂停时：前台音频追视频返回画面当前位置，否则返回冻结的音频位置
+            if self.video_master.load(Ordering::Relaxed) {
+                return self.video_target_us.load(Ordering::Relaxed).max(base);
+            }
             return self.last_pts_us.load(Ordering::Relaxed).max(base);
         }
 
@@ -314,7 +317,9 @@ impl PlayClock {
     pub fn audio_position_us(&self) -> i64 {
         let base = self.base_pts_us.load(Ordering::Relaxed);
         if self.paused.load(Ordering::Relaxed) {
-            return self.last_pts_us.load(Ordering::Relaxed).max(base);
+            let last = self.last_pts_us.load(Ordering::Relaxed);
+            // 若视频比音频超前很多（如后台切回暂停），音频位置以 base + 已播帧为准而非画面位置
+            return if last > base { last } else { base };
         }
         let sr = self.sample_rate.load(Ordering::Relaxed).max(1) as i64;
         let now_ns = monotonic_nanos();
@@ -365,21 +370,24 @@ impl PlayClock {
     }
 
     pub fn set_paused(&self, p: bool) {
-        let was = self.paused.swap(p, Ordering::Relaxed);
+        let was = self.paused.load(Ordering::Relaxed);
         if p {
-            // 进入暂停：把当前真实播放位置冻结到 last_pts_us
-            if !was {
-                let cur = self.position_us();
-                self.last_pts_us.store(cur.max(0), Ordering::Relaxed);
-            }
+            // 进入暂停：先读取「此刻未改 paused 标志前」的真实实时位置，再置 paused 冻结
+            let cur = self.position_us();
+            self.paused.store(true, Ordering::Relaxed);
+            self.last_pts_us.store(cur.max(0), Ordering::Relaxed);
+            self.last_cb_frames.store(0, Ordering::Relaxed);
         } else {
             // 恢复播放：以冻结位置为基点继续累计真实播放帧
-            let cur = self.last_pts_us.load(Ordering::Relaxed).max(0);
-            self.base_pts_us.store(cur, Ordering::Relaxed);
-            self.played_frames_since_seek.store(0, Ordering::Relaxed);
-            self.last_cb_frames.store(0, Ordering::Relaxed);
-            self.last_cb_mono_ns.store(monotonic_nanos(), Ordering::Relaxed);
-            self.hw_base.store(0, Ordering::Relaxed);
+            self.paused.store(false, Ordering::Relaxed);
+            if was {
+                let cur = self.last_pts_us.load(Ordering::Relaxed).max(0);
+                self.base_pts_us.store(cur, Ordering::Relaxed);
+                self.played_frames_since_seek.store(0, Ordering::Relaxed);
+                self.last_cb_frames.store(0, Ordering::Relaxed);
+                self.last_cb_mono_ns.store(monotonic_nanos(), Ordering::Relaxed);
+                self.hw_base.store(0, Ordering::Relaxed);
+            }
         }
     }
 
