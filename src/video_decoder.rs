@@ -682,7 +682,6 @@ fn decode_loop(
                         }
 
                         if let Some(audio_base) = audio_anchor {
-                            avsync_tick += 1;
                             // 精睡到音频时钟追上本帧 PTS 前 4ms（单次最多睡 45ms，避免长 GOp 帧阻塞 seek 响应）；
                             // 未睡完的部分由外层下一轮继续接管同一帧？不：直接睡满（上限 120ms，绝大多数帧间隔仅 33ms），
                             // 确保严格按音频节奏逐帧出，绝不 2.5x 快进。
@@ -710,6 +709,13 @@ fn decode_loop(
 
                             // 落后音频 >120ms 才丢帧追赶（非每帧连丢：连续丢满 6 帧强制送 1 帧防止定格）
                             if cur_diff_us < -120_000 && avsync_stat_cnt < 6 {
+                                avsync_tick += 1;
+                                if avsync_tick <= 120 {
+                                    crate::mxprobe::log_public(&format!(
+                                        "[Frame] n={} DROP pts={}ms audio={}ms diff={}ms",
+                                        avsync_tick, pts_us / 1000, cur_audio / 1000, cur_diff_us / 1000
+                                    ));
+                                }
                                 codec.release_output_buffer(buf, false).ok();
                                 stat_drop += 1;
                                 avsync_stat_cnt += 1;
@@ -718,13 +724,14 @@ fn decode_loop(
                             avsync_stat_cnt = 0;
                             codec.release_output_buffer(buf, true).ok();
                             stat_render += 1;
+                            avsync_tick += 1;
                             if pts_us >= 0 {
                                 controls.last_pts_us.store(pts_us, Ordering::Relaxed);
                             }
-                            if avsync_tick % 60 == 0 {
+                            if avsync_tick <= 120 {
                                 crate::mxprobe::log_public(&format!(
-                                    "[AVSync] video_pts={}ms audio_pos={}ms diff={}ms",
-                                    pts_us / 1000, cur_audio / 1000, cur_diff_us / 1000
+                                    "[Frame] n={} pts={}ms audio={}ms diff_pre_sleep={}ms",
+                                    avsync_tick, pts_us / 1000, cur_audio / 1000, cur_diff_us / 1000
                                 ));
                             }
                             // 送出这帧后本轮先回到循环顶部继续喂输入，保持流水线满载
