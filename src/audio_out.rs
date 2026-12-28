@@ -198,6 +198,7 @@ pub struct PlayClock {
     hw_query_mono_ns: AtomicI64,
     /// 自锚点以来累计从 Ring pop 进 AAudio 的总帧数（含门控后弹出的帧）
     popped_total_frames: AtomicI64,
+    paused_audio_us: AtomicI64,
 }
 
 fn monotonic_nanos() -> i64 {
@@ -238,7 +239,7 @@ impl PlayClock {
             last_cb_frames: AtomicI64::new(0),
             last_cb_mono_ns: AtomicI64::new(0),
             last_cb_interval_ns: AtomicI64::new(20_000_000),
-            internal_delay_us: AtomicI64::new(200_000),
+            internal_delay_us: AtomicI64::new(120_000),
             video_master: AtomicBool::new(false),
             video_target_us: AtomicI64::new(0),
             fg_catchup: AtomicBool::new(false),
@@ -246,6 +247,7 @@ impl PlayClock {
             hw_played_since_anchor: AtomicI64::new(0),
             hw_query_mono_ns: AtomicI64::new(0),
             popped_total_frames: AtomicI64::new(0),
+            paused_audio_us: AtomicI64::new(0),
         })
     }
 
@@ -315,10 +317,17 @@ impl PlayClock {
         self.fg_catchup.load(Ordering::Relaxed)
     }
 
-    /// 音频重锚定到指定播放位置（seek 或对齐重置时调用）。
-    /// 注意：重锚定发生在「清空 Ring 后、新 PCM 尚未送入 AAudio」的时刻（如 seek），
-    /// 因此把硬件累计播放帧当前值设为锚点，随后进队列的每一帧都会按顺序到达喇叭。
+    /// 音频重锚定到指定播放位置（seek 或安全阀对齐时调用）。
+    /// 同步调用 AAudioStream_requestFlush 把硬件内部队列里残留的旧 PCM 立即丢弃（流保持运行不中断），
+    /// 从而保证队列里剩下的每一帧都属于新锚点位置，排队深度与音频位置计算完全精确。
     pub fn reanchor_audio_pos(&self, pts_us: i64) {
+        // 先将 base 临时标记，并立即 flush 硬件队列
+        let sp = self.stream_ptr.load(Ordering::Relaxed) as usize as *mut ffi::AAudioStream;
+        if !sp.is_null() && !self.paused.load(Ordering::Relaxed) {
+            unsafe {
+                let _ = ffi::AAudioStream_requestFlush(sp);
+            }
+        }
         self.base_pts_us.store(pts_us.max(0), Ordering::Relaxed);
         self.played_frames_since_seek.store(0, Ordering::Relaxed);
         self.last_cb_frames.store(0, Ordering::Relaxed);
@@ -387,8 +396,7 @@ impl PlayClock {
     pub fn audio_position_us(&self) -> i64 {
         let base = self.base_pts_us.load(Ordering::Relaxed);
         if self.paused.load(Ordering::Relaxed) {
-            let last = self.last_pts_us.load(Ordering::Relaxed);
-            return if last > base { last } else { base };
+            return self.paused_audio_us.load(Ordering::Relaxed).max(base);
         }
         let sr = self.sample_rate.load(Ordering::Relaxed).max(1) as i64;
         self.refresh_internal_delay(sr);
@@ -445,21 +453,26 @@ impl PlayClock {
     pub fn set_paused(&self, p: bool) {
         let was = self.paused.load(Ordering::Relaxed);
         if p {
-            // 进入暂停：先读取「此刻未改 paused 标志前」的真实实时位置，再置 paused 冻结
-            let cur = self.position_us();
+            // 进入暂停：先读取当前真实「音频位置」并冻结（避免把画面超前量混进音频基准）
+            let cur = self.audio_position_us();
             self.paused.store(true, Ordering::Relaxed);
+            self.paused_audio_us.store(cur.max(0), Ordering::Relaxed);
             self.last_pts_us.store(cur.max(0), Ordering::Relaxed);
             self.last_cb_frames.store(0, Ordering::Relaxed);
         } else {
-            // 恢复播放：以冻结位置为基点继续累计真实播放帧
             self.paused.store(false, Ordering::Relaxed);
             if was {
-                let cur = self.last_pts_us.load(Ordering::Relaxed).max(0);
+                // 恢复播放：以暂停时冻结的真实音频位置为新 base，重新锚定硬件帧计数与 pop 计数
+                let cur = self.paused_audio_us.load(Ordering::Relaxed).max(0);
                 self.base_pts_us.store(cur, Ordering::Relaxed);
                 self.played_frames_since_seek.store(0, Ordering::Relaxed);
                 self.last_cb_frames.store(0, Ordering::Relaxed);
                 self.last_cb_mono_ns.store(monotonic_nanos(), Ordering::Relaxed);
                 self.hw_base.store(0, Ordering::Relaxed);
+                // 重置硬件锚点，下一次 getTimestamp 以当前硬件帧为 0 起点累计
+                self.hw_anchor_frames.store(0, Ordering::Relaxed);
+                self.hw_played_since_anchor.store(0, Ordering::Relaxed);
+                self.hw_query_mono_ns.store(monotonic_nanos(), Ordering::Relaxed);
             }
         }
     }
@@ -512,14 +525,18 @@ fn apply_safety_valve(ring: &Mutex<Ring>, clock: &PlayClock, sample_rate: u32, c
         return false;
     };
     let lag_us = v_target - head_pts;
-    // 音频明显落后于画面（如画面恢复后音频还在放很久以前的缓冲）：丢弃未播 PCM 追上画面
-    if lag_us > 260_000 {
-        let skip_us = lag_us - 60_000;
+    // 音频明显落后于画面：丢弃 Ring 中落后部分的未播 PCM，同时 flush AAudio 硬件队列里的旧声音，无缝接上当前画面的声音
+    if lag_us > 300_000 {
+        let skip_us = lag_us - 40_000;
         let before = r.len();
         r.skip_duration_us(skip_us, sample_rate as u64);
         let skipped = before - r.len();
         let skipped_us = (skipped as i64 / (channels.max(1) * 2) as i64) * 1_000_000 / sr;
-        if let Some(new_head) = r.head_pts_us(sample_rate as u64) {
+        // 先释放 Ring 锁再 requestFlush + 重锚，避免死锁（回调 pop Ring 锁，不会反向调用本函数）
+        let new_head_opt = r.head_pts_us(sample_rate as u64);
+        drop(r);
+        if let Some(new_head) = new_head_opt {
+            // 新队首 PCM 直接从此刻起进入 AAudio，约 internal_delay 后发声，因此当前音频位置记为 (new_head - internal_delay)
             clock.reanchor_audio_pos((new_head - internal_delay_us).max(0));
         }
         crate::mxprobe::log_public(&format!(
@@ -752,12 +769,8 @@ impl AudioOutput {
             let target_buf = sample_rate as i32 / 5;
             ffi::AAudioStream_setBufferSizeInFrames(stream, target_buf);
             let real_buf = ffi::AAudioStream_getBufferSizeInFrames(stream).max(0);
-            clock.internal_delay_us.store(
-                (real_buf as i64) * 1_000_000 / (sample_rate.max(1) as i64),
-                Ordering::Relaxed,
-            );
             crate::mxprobe::log_public(&format!(
-                "[Audio] AAudio burst={burst} 内部缓冲目标={target_buf} 实际={real_buf}帧 (延迟补偿={}ms)",
+                "[Audio] AAudio burst={burst} 内部缓冲目标={target_buf} 实际={real_buf}帧 (初始延迟补偿={}ms，运行后按 getTimestamp 实测校准)",
                 clock.internal_delay_us.load(Ordering::Relaxed) / 1000
             ));
 
