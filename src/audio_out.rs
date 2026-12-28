@@ -689,12 +689,6 @@ fn apply_safety_valve(
     }
     false
 }
-                clock.gate_paused_at_speaking.store(0, Ordering::Relaxed);
-            }
-        }
-    }
-    false
-}
 
 unsafe extern "C" fn audio_data_cb(
     stream: *mut ffi::AAudioStream,
