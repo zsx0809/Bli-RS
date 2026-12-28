@@ -411,20 +411,47 @@ fn resume_video_after_background() {
         if fresh_audio_us > 0 {
             dec.controls.request_seek(fresh_audio_us);
         }
-        // 超时兜底：若目标区间下载迟迟未到，3.5s 后无论如何交棒回前台「音频追视频」，不让画面长时间处在丢帧追赶态
+        // 超时兜底修正：回前台「视频追音频」若 3.5s 仍未对齐（说明 seek 目标区网络还没拉到），
+        // 不能直接硬切「音频追视频」（否则声音会领先画面数秒且永远回不去）！
+        // 正确做法：重发一次视频 seek 到「当前最新音频位置」追赶，总共尝试最多 3 次（约 10s）直到真对齐。
         if let Some(ref c) = clock {
-            let clk_timeout = c.clone();
+            let clk_to = c.clone();
             let sess_for_to = session;
             std::thread::spawn(move || {
-                std::thread::sleep(std::time::Duration::from_millis(3500));
-                if PLAY_SESSION.load(Ordering::SeqCst) == sess_for_to
-                    && !IN_BACKGROUND.load(Ordering::SeqCst)
-                    && clk_timeout.is_fg_catchup()
-                {
-                    clk_timeout.set_fg_catchup(false);
-                    clk_timeout.set_video_master(true);
-                    crate::mxprobe::log_public("[AVSync] 回前台追赶超时兜底(3.5s)，切回前台音频追视频");
+                let mut attempts = 0;
+                for _ in 0..30 {
+                    std::thread::sleep(std::time::Duration::from_millis(350));
+                    if PLAY_SESSION.load(Ordering::SeqCst) != sess_for_to
+                        || IN_BACKGROUND.load(Ordering::SeqCst)
+                    {
+                        return;
+                    }
+                    if !clk_to.is_fg_catchup() {
+                        return; // 已正常对齐交棒
+                    }
+                    attempts += 1;
+                    if attempts % 10 == 0 {
+                        // 每 3.5 秒把视频 seek 重新拉到最新音频位置，追赶正在前进的声音
+                        let fresh_a = clk_to.audio_position_us().max(0);
+                        if let Ok(cur) = CURRENT.lock() {
+                            if let Some(ref d) = *cur {
+                                d.controls.request_seek(fresh_a);
+                            }
+                        }
+                        crate::mxprobe::log_public(&format!(
+                            "[AVSync] 回前台视频仍在追赶中，重发 seek 到最新音频位置 {}ms (attempt={})",
+                            fresh_a / 1000, attempts / 10
+                        ));
+                    }
                 }
+                // 10.5s 仍未对齐的极端网络：强制画面 seek 到当前音频位置后再交棒，保证不带着大偏差切模式
+                let fresh_a = clk_to.audio_position_us().max(0);
+                if let Ok(cur) = CURRENT.lock() {
+                    if let Some(ref d) = *cur {
+                        d.controls.request_seek(fresh_a);
+                    }
+                }
+                crate::mxprobe::log_public("[AVSync] 回前台追赶达到最终尝试上限，强制画面 seek 对齐音频后交棒");
             });
         }
 
