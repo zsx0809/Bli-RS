@@ -631,9 +631,9 @@ fn apply_safety_valve(
     let speaking_pts = clock.audio_position_us();
     clock.real_speaking_us.store(speaking_pts, Ordering::Relaxed);
 
-    // ---- 1. 安全阀：当音频滞后画面超过 170ms 时快进对齐，把常态音画差收敛在百毫秒内 ----
+    // ---- 1. 安全阀：仅在音频真的大幅错位（滞后画面 >280ms）时才快进对齐，避免百毫秒级微小抖动触发丢字 ----
     let lag_us = v_target - speaking_pts;
-    if lag_us > 170_000 {
+    if lag_us > 280_000 {
         // 需要丢弃 Ring 里「落后那段」的字节。因为 AAudio 内部还排着约 internal_us 的旧 PCM，
         // 直接 flush 硬件队列 + 丢弃 Ring 中一段超出对齐点的旧 PCM，然后重新等待回调锁定新锚点。
         let _internal_est = clock.internal_delay_us.load(Ordering::Relaxed).max(0).min(150_000);
