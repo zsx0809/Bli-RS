@@ -1448,15 +1448,16 @@ fn start_playback(
         if arx.recv_timeout(std::time::Duration::from_secs(4)).is_ok() {
             crate::mxprobe::log_public("[Audio] 首段就绪");
         } else if abuf.is_failed() {
-            crate::mxprobe::log_public("[Audio] 音频下载失败，本次将静音播放");
+            crate::mxprobe::log_public("[Audio] 音频下载彻底失败，本次将静音播放");
         } else {
-            crate::mxprobe::log_public("[Audio] 音频首段等待超时，继续尝试解码");
+            crate::mxprobe::log_public("[Audio] 音频首段暂未就绪（弱网），不取消下载：照常启动解码器阻塞等数据并优先拉取音频");
         }
 
-        let audio_ready_ok = !abuf.is_failed() && (abuf.contiguous_prefix() > 0 || abuf.is_finished());
+        // 只有当下载线程彻底报错放弃（is_failed）且一个字节都没下到才放弃音轨；
+        // 弱网首段慢绝不 acancel！一旦取消音频下载线程，整场视频就会永久静音再也追不上。
+        let audio_ready_ok = !(abuf.is_failed() && abuf.contiguous_prefix() == 0);
         if !audio_ready_ok {
-            acancel.store(true, Ordering::Relaxed);
-            crate::mxprobe::log_public("[Audio] 音频不可用，跳过音频解码器，视频独立走时");
+            crate::mxprobe::log_public("[Audio] 音频确实不可用（下载已彻底失败），跳过音频解码器");
             None
         } else {
             let (sr, ch) = crate::audio_decoder::probe_format(abuf.clone(), Some(acancel.clone()));
