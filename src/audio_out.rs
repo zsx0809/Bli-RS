@@ -534,6 +534,7 @@ fn apply_safety_valve(ring: &Mutex<Ring>, clock: &PlayClock, sample_rate: u32, c
         let skipped_us = (skipped as i64 / (channels.max(1) * 2) as i64) * 1_000_000 / sr;
         // 先释放 Ring 锁再 requestFlush + 重锚，避免死锁（回调 pop Ring 锁，不会反向调用本函数）
         let new_head_opt = r.head_pts_us(sample_rate as u64);
+        let next_pts_ms = new_head_opt.unwrap_or(0) / 1000;
         drop(r);
         if let Some(new_head) = new_head_opt {
             // 新队首 PCM 直接从此刻起进入 AAudio，约 internal_delay 后发声，因此当前音频位置记为 (new_head - internal_delay)
@@ -542,7 +543,7 @@ fn apply_safety_valve(ring: &Mutex<Ring>, clock: &PlayClock, sample_rate: u32, c
         crate::mxprobe::log_public(&format!(
             "[AVGate] 安全阀触发：音频落后视频 {}ms，丢弃 {}ms 未播 PCM 追赶 (next_pts={}ms, v={}ms)",
             lag_us / 1000, skipped_us / 1000,
-            r.head_pts_us(sample_rate as u64).unwrap_or(0) / 1000, v_target / 1000
+            next_pts_ms, v_target / 1000
         ));
         return true;
     }
