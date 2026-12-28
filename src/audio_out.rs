@@ -207,6 +207,7 @@ pub struct PlayClock {
     last_hw_played_frames: AtomicI64,
     last_smooth_mono_ns: AtomicI64,
     last_smooth_pos_us: AtomicI64,
+    last_tail_pts_us: AtomicI64,
 }
 
 fn monotonic_nanos() -> i64 {
@@ -263,6 +264,7 @@ impl PlayClock {
             last_hw_played_frames: AtomicI64::new(0),
             last_smooth_mono_ns: AtomicI64::new(0),
             last_smooth_pos_us: AtomicI64::new(0),
+            last_tail_pts_us: AtomicI64::new(0),
         })
     }
 
@@ -345,6 +347,7 @@ impl PlayClock {
         self.last_smooth_pos_us.store(pts_us.max(0), Ordering::Relaxed);
         self.last_smooth_mono_ns.store(monotonic_nanos(), Ordering::Relaxed);
         self.gate_paused_at_speaking.store(0, Ordering::Relaxed);
+        self.last_tail_pts_us.store(pts_us.max(0), Ordering::Relaxed);
         self.last_cb_frames.store(0, Ordering::Relaxed);
         self.last_cb_mono_ns.store(monotonic_nanos(), Ordering::Relaxed);
         // 队列已清空：建立「重锚时刻快照」——当前已 pop 总数、当前硬件已播总数、已 flush 丢弃总数
@@ -594,9 +597,13 @@ fn apply_safety_valve(
     let internal_us = clock.internal_delay_us.load(Ordering::Relaxed).max(0);
 
     if let Some(head_pts) = head_pts_opt {
-        // Ring 队首 PCM 是从「Ring 内剩余 PCM 播完之后 + AAudio 内剩余 PCM 播完之后」才会被听到的声音。
-        // 因此「下一个即将出喇叭的 PCM 的位置」 ≈ head_pts - ring_buf_us - internal_us
-        let speaking_pts = head_pts - ring_buf_us - internal_us;
+        clock.last_tail_pts_us.store(head_pts, Ordering::Relaxed);
+    }
+    {
+        // 时间轴守恒推导：AAudio 队列最后一帧的位置就是当前队列里最新的 PCM 末尾（Ring 非空时即 Ring 队首 PTS；
+        // Ring 被抽空时则为上一次记录的队尾位置），从该位置往回倒推硬件剩余排队时长 internal_us 即得此刻喇叭发声点。
+        let tail_end_pts = head_pts_opt.unwrap_or_else(|| clock.last_tail_pts_us.load(Ordering::Relaxed));
+        let speaking_pts = tail_end_pts - internal_us;
         clock.real_speaking_us.store(speaking_pts, Ordering::Relaxed);
 
         let lag_us = v_target - speaking_pts;
