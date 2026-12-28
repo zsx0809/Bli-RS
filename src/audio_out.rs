@@ -485,6 +485,11 @@ impl PlayClock {
             self.last_cb_frames.store(0, Ordering::Relaxed);
         } else {
             self.paused.store(false, Ordering::Relaxed);
+            // 用户恢复播放：立即恢复硬件流运行（若画面尚未到位，门控线程会在几毫秒内按 speaking_pts 决定是否再次暂停等待）
+            let sp = self.stream_ptr.load(Ordering::Relaxed) as usize as *mut ffi::AAudioStream;
+            if !sp.is_null() {
+                unsafe { ffi::AAudioStream_requestStart(sp) };
+            }
             if was {
                 // 恢复播放：以暂停时冻结的真实音频位置为新 base，重新锚定硬件帧计数与 pop 计数
                 let cur = self.paused_audio_us.load(Ordering::Relaxed).max(0);
@@ -832,7 +837,10 @@ impl AudioOutput {
             let gate_stop = Arc::new(AtomicBool::new(false));
 
             // 独立门控线程：5ms 一次检查画面进度与音频队列位置，负责 requestPause / requestStart 与追赶安全阀。
-            // 因为 requestPause 后 AAudio 回调会停止，门控必须由外部线程驱动才能在画面到位后自动叫醒音频。
+            // 起播保护：初始立即 requestPause 硬件流，等 play() 的首帧回调（clk.set_paused(false)）或后台模式再放开，
+            // 防止视频解码还没出首帧时声音自己提前唱了 1~3 秒。
+            unsafe { ffi::AAudioStream_requestPause(stream) };
+            clock.set_paused(true);
             {
                 let ring_c = ring.clone();
                 let clock_c = clock.clone();
