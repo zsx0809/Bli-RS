@@ -433,12 +433,21 @@ fn decode_loop(
                             // 用户又发起了新 seek：立即中断本次写入，回到主循环处理最新目标
                             break;
                         }
+                        output.tick_safety_valve();
                         if output.clock.is_paused() {
-                            // 暂停期间丢弃写入、保留未写部分等待恢复时重试（或直接留在 codec 外缓存）
+                            // 暂停期间等待恢复时重试（PCM 留在本地，不写不丢）
                             std::thread::sleep(Duration::from_millis(20));
                             continue;
                         }
-                        let n = output.write(&pcm[off..], pts_us.max(0));
+                        // 计算当前子片起始采样点的精确 PTS（避免整块 PCM 共用同一个起始 pts 导致锚点阶梯误差）
+                        let sub_pts_us = if pts_us >= 0 {
+                            let bytes_per_frame = (src_channels.max(1) as usize) * 2;
+                            let done_frames = (off / bytes_per_frame) as i64;
+                            pts_us + done_frames * 1_000_000 / (src_sample_rate.max(1) as i64)
+                        } else {
+                            0
+                        };
+                        let n = output.write(&pcm[off..], sub_pts_us);
                         off += n;
                         if n == 0 {
                             std::thread::sleep(Duration::from_millis(5));

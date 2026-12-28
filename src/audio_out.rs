@@ -18,6 +18,7 @@
 
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::collections::VecDeque;
 
 use ndk_sys as ffi;
 
@@ -25,14 +26,23 @@ struct Ring {
     buf: Vec<u8>,
     read: u64,
     write: u64,
+    read_frames: u64,
+    write_frames: u64,
+    /// (逻辑帧序号, 该帧 PTS us) 锚点：音频帧严格顺序入队，查询任意位置 PTS 直接插值
+    anchors: VecDeque<(u64, i64)>,
+    frame_bytes: usize,
 }
 
 impl Ring {
-    fn new(capacity: usize) -> Self {
+    fn new(capacity: usize, frame_bytes: usize) -> Self {
         Self {
             buf: vec![0u8; capacity],
             read: 0,
             write: 0,
+            read_frames: 0,
+            write_frames: 0,
+            anchors: VecDeque::new(),
+            frame_bytes: frame_bytes.max(1),
         }
     }
 
@@ -44,9 +54,9 @@ impl Ring {
         self.buf.len() as u64
     }
 
-    fn push(&mut self, data: &[u8]) -> usize {
+    fn push(&mut self, data: &[u8], pts_us: i64) -> usize {
         let space = (self.cap() - self.len()) as usize;
-        let n = data.len().min(space);
+        let n = (data.len().min(space) / self.frame_bytes) * self.frame_bytes;
         let cap = self.cap() as usize;
         let wpos = (self.write % self.cap()) as usize;
         let first = n.min(cap - wpos);
@@ -54,8 +64,24 @@ impl Ring {
         if n > first {
             self.buf[..n - first].copy_from_slice(&data[first..n]);
         }
+        if n > 0 {
+            let n_frames = (n / self.frame_bytes) as u64;
+            self.anchors.push_back((self.write_frames, pts_us));
+            self.write_frames += n_frames;
+            self.prune_anchors();
+        }
         self.write += n as u64;
         n
+    }
+
+    fn prune_anchors(&mut self) {
+        while self.anchors.len() > 2 {
+            if self.anchors[1].0 <= self.read_frames {
+                self.anchors.pop_front();
+            } else {
+                break;
+            }
+        }
     }
 
     fn pop(&mut self, out: &mut [u8]) -> usize {
@@ -68,12 +94,69 @@ impl Ring {
         if n > first {
             out[first..n].copy_from_slice(&self.buf[..n - first]);
         }
+        self.read_frames += (n / self.frame_bytes) as u64;
         self.read += n as u64;
+        self.prune_anchors();
         n
+    }
+
+    /// 当前环形缓冲队首采样点对应的精确 PTS（us）
+    fn head_pts_us(&self, sample_rate: u64) -> Option<i64> {
+        if self.len() == 0 || self.anchors.is_empty() {
+            return None;
+        }
+        let sr = sample_rate.max(1) as i64;
+        // 找最后一个 frame <= read_frames 的锚点
+        let mut prev: Option<(u64, i64)> = None;
+        let mut next: Option<(u64, i64)> = None;
+        for &(f, p) in &self.anchors {
+            if f <= self.read_frames {
+                prev = Some((f, p));
+            } else {
+                next = Some((f, p));
+                break;
+            }
+        }
+        match (prev, next) {
+            (Some((pf, pp)), Some((nf, np))) => {
+                if nf > pf {
+                    let ratio = (self.read_frames - pf) as f64 / (nf - pf) as f64;
+                    Some(pp + ((np - pp) as f64 * ratio) as i64)
+                } else {
+                    Some(pp)
+                }
+            }
+            (Some((pf, pp)), None) => Some(pp + ((self.read_frames - pf) as i64 * 1_000_000) / sr),
+            (None, Some((_, p))) => Some(p),
+            (None, None) => None,
+        }
+    }
+
+    /// 丢弃 Ring 中指定时长的未播 PCM（仅用于音频向视频对齐快进，不涉及已播内容）
+    fn skip_duration_us(&mut self, skip_us: i64, sample_rate: u64) {
+        if skip_us <= 0 {
+            return;
+        }
+        let want_bytes = ((skip_us * sample_rate.max(1) as i64) / 1_000_000) as u64
+            * self.frame_bytes as u64;
+        let avail = self.len();
+        let drop_b = ((want_bytes.min(avail) / self.frame_bytes as u64) * self.frame_bytes as u64) as usize;
+        let mut out_tmp = vec![0u8; drop_b.min(64 * 1024).max(self.frame_bytes)];
+        let mut left = drop_b;
+        while left > 0 {
+            let chunk = left.min(out_tmp.len());
+            let got = self.pop(&mut out_tmp[..chunk]);
+            if got == 0 {
+                break;
+            }
+            left -= got;
+        }
     }
 
     fn clear(&mut self) {
         self.read = self.write;
+        self.read_frames = self.write_frames;
+        self.anchors.clear();
     }
 }
 
@@ -94,6 +177,19 @@ pub struct PlayClock {
     dead: AtomicBool,
     last_pts_us: AtomicI64,
     base_pts_us: AtomicI64,
+    /// 音频模式：自 reseek_to 起真实播放的 PCM 帧累计数（不含静音/等待部分）
+    played_frames_since_seek: AtomicI64,
+    last_cb_frames: AtomicI64,
+    last_cb_mono_ns: AtomicI64,
+    last_cb_interval_ns: AtomicI64,
+    /// AAudio 内部缓冲折算的硬件排队延迟（us），从 open 时的实际 BufferSizeInFrames 得出
+    internal_delay_us: AtomicI64,
+    /// 前台「音频追视频」开关：true = 视频主时钟、音频跟随；false = 音频时钟（后台/回前台追齐）
+    video_master: AtomicBool,
+    /// 视频侧当前播放帧 PTS（us），由视频解码器送显时更新
+    video_target_us: AtomicI64,
+    /// 回前台后「视频追音频」追赶阶段标记
+    fg_catchup: AtomicBool,
 }
 
 fn monotonic_nanos() -> i64 {
@@ -130,6 +226,14 @@ impl PlayClock {
             dead: AtomicBool::new(false),
             last_pts_us: AtomicI64::new(-1),
             base_pts_us: AtomicI64::new(0),
+            played_frames_since_seek: AtomicI64::new(0),
+            last_cb_frames: AtomicI64::new(0),
+            last_cb_mono_ns: AtomicI64::new(0),
+            last_cb_interval_ns: AtomicI64::new(20_000_000),
+            internal_delay_us: AtomicI64::new(200_000),
+            video_master: AtomicBool::new(false),
+            video_target_us: AtomicI64::new(0),
+            fg_catchup: AtomicBool::new(false),
         })
     }
 
@@ -138,54 +242,101 @@ impl PlayClock {
             return -1;
         }
         let base = self.base_pts_us.load(Ordering::Relaxed);
-        let now_ns = monotonic_nanos();
-
         if self.paused.load(Ordering::Relaxed) {
-            return base;
+            // 暂停时返回最后冻结的位置
+            return self.last_pts_us.load(Ordering::Relaxed).max(base);
         }
 
-        let anchor = self.anchor_mono_ns.load(Ordering::Relaxed);
-        let mono_est_us = if anchor > 0 && now_ns >= anchor {
-            base + ((now_ns - anchor) / 1000) as i64
-        } else {
-            base
-        };
-
-        // 纯单调时钟锚点为主时钟（严格 1.0x 平滑连续，绝不受回调块大小/欠载补零造成锯齿），
-        // 硬件 getTimestamp 仅作慢漂校准（差值超过 150ms 才软纠偏，且每次最多拉回一半避免突跳）。
-        let sp = self.stream_ptr.load(Ordering::Relaxed) as usize as *mut ffi::AAudioStream;
-        if !sp.is_null() {
-            let last_q = self.last_ts_query_ns.load(Ordering::Relaxed);
-            if now_ns - last_q >= 40_000_000 {
-                self.last_ts_query_ns.store(now_ns, Ordering::Relaxed);
-                let hw_base = self.hw_base.load(Ordering::Relaxed);
-                unsafe {
-                    let mut frame_pos: i64 = -1;
-                    let mut ts_ns: i64 = 0;
-                    if ffi::AAudioStream_getTimestamp(sp, 1, &mut frame_pos, &mut ts_ns)
-                        == ffi::AAUDIO_OK as i32
-                        && frame_pos >= 0
-                    {
-                        if hw_base == 0 && self.hw_base.load(Ordering::Relaxed) == 0 {
-                            // 首次拿到有效硬件位置时锚定
-                            self.hw_base.store(frame_pos.max(1), Ordering::Relaxed);
-                        } else {
-                            let sr = self.sample_rate.load(Ordering::Relaxed).max(1);
-                            let extra_ns = ((now_ns - ts_ns).max(0)).min(80_000_000);
-                            let extra_frames = (extra_ns * sr as i64) / 1_000_000_000;
-                            let hw_real_frames = (frame_pos + extra_frames - hw_base).max(0);
-                            let hw_us = base + (hw_real_frames * 1_000_000 / sr as i64);
-                            let drift_us = mono_est_us - hw_us;
-                            // 漂移超过 200ms 才做硬对齐（如欠载几秒后），小漂移完全信任平滑单调时钟
-                            if drift_us.abs() > 200_000 {
-                                self.anchor_mono_ns.store(now_ns - (drift_us / 2) * 1000, Ordering::Relaxed);
-                            }
-                        }
-                    }
-                }
+        // 前台音频追视频模式：对外主位置即画面当前位置
+        if self.video_master.load(Ordering::Relaxed) {
+            let vp = self.video_target_us.load(Ordering::Relaxed);
+            if vp >= 0 {
+                return vp;
             }
         }
-        mono_est_us
+
+        // 音频时钟模式：以「真实播出的 PCM 帧数」扣除 AAudio 内部排队缓冲后为基准，欠载/等待静音绝不偷跑；
+        // 两次回调之间用本次已播比例做微插值，既严格单调又平滑无阶梯。
+        self.audio_position_us()
+    }
+
+    /// 回调专用：记录本次回调实际播出的真实声音帧数与回调周期
+    fn note_cb_played(&self, real_frames: i64, total_cb_frames: i64, now_ns: i64) {
+        let prev_ts = self.last_cb_mono_ns.swap(now_ns, Ordering::Relaxed);
+        if prev_ts > 0 && now_ns > prev_ts {
+            let dt = now_ns - prev_ts;
+            if dt > 0 && dt < 500_000_000 {
+                self.last_cb_interval_ns.store(dt, Ordering::Relaxed);
+            }
+        } else if total_cb_frames > 0 {
+            let sr = self.sample_rate.load(Ordering::Relaxed).max(1) as i64;
+            self.last_cb_interval_ns.store(total_cb_frames * 1_000_000_000 / sr, Ordering::Relaxed);
+        }
+        self.played_frames_since_seek.fetch_add(real_frames.max(0), Ordering::Relaxed);
+        self.last_cb_frames.store(total_cb_frames.max(0), Ordering::Relaxed);
+    }
+
+    pub fn set_video_master(&self, v: bool) {
+        self.video_master.store(v, Ordering::Relaxed);
+    }
+
+    pub fn is_video_master(&self) -> bool {
+        self.video_master.load(Ordering::Relaxed)
+    }
+
+    pub fn set_video_target(&self, pts_us: i64) {
+        self.video_target_us.store(pts_us.max(0), Ordering::Relaxed);
+    }
+
+    pub fn video_target_us(&self) -> i64 {
+        self.video_target_us.load(Ordering::Relaxed)
+    }
+
+    pub fn set_fg_catchup(&self, v: bool) {
+        self.fg_catchup.store(v, Ordering::Relaxed);
+    }
+
+    pub fn is_fg_catchup(&self) -> bool {
+        self.fg_catchup.load(Ordering::Relaxed)
+    }
+
+    /// 音频重锚定到指定播放位置（seek 或对齐重置时调用）
+    pub fn reanchor_audio_pos(&self, pts_us: i64) {
+        self.base_pts_us.store(pts_us.max(0), Ordering::Relaxed);
+        self.played_frames_since_seek.store(0, Ordering::Relaxed);
+        self.last_cb_frames.store(0, Ordering::Relaxed);
+        self.last_cb_mono_ns.store(monotonic_nanos(), Ordering::Relaxed);
+        self.last_pts_us.store(pts_us.max(0), Ordering::Relaxed);
+    }
+
+    /// 纯音频播放位置（喇叭口实际发声位置，不受 video_master 覆盖影响，用于回前台对齐与校准）：
+    /// 已 pop 进 AAudio 的 PCM 还要在硬件内部队列里排队约 internal_delay 才从喇叭播出，因此减去该延迟。
+    pub fn audio_position_us(&self) -> i64 {
+        let base = self.base_pts_us.load(Ordering::Relaxed);
+        if self.paused.load(Ordering::Relaxed) {
+            return self.last_pts_us.load(Ordering::Relaxed).max(base);
+        }
+        let sr = self.sample_rate.load(Ordering::Relaxed).max(1) as i64;
+        let now_ns = monotonic_nanos();
+        let last_cb = self.last_cb_mono_ns.load(Ordering::Relaxed);
+        let prev_frames = self.played_frames_since_seek.load(Ordering::Relaxed);
+        let last_chunk_frames = self.last_cb_frames.load(Ordering::Relaxed);
+        let internal_us = self.internal_delay_us.load(Ordering::Relaxed).max(0);
+        let popped_us = if last_cb > 0 && last_chunk_frames > 0 && now_ns > last_cb {
+            let interval = self.last_cb_interval_ns.load(Ordering::Relaxed).max(1);
+            let elapsed = (now_ns - last_cb).min(interval) as i64;
+            let extra = (last_chunk_frames as f64 * (elapsed as f64 / interval as f64)) as i64;
+            let total_f = (prev_frames - last_chunk_frames + extra).max(0);
+            total_f * 1_000_000 / sr
+        } else {
+            prev_frames.max(0) * 1_000_000 / sr
+        };
+        // 若已积累弹出量超过 internal_us，则推进喇叭位置；尚未填满内部管道期间保持在 base 等待
+        if popped_us >= internal_us {
+            base + (popped_us - internal_us)
+        } else {
+            base
+        }
     }
 
     pub fn set_format(&self, sample_rate: u32, channel_count: u32, bytes_per_sample: u64) {
@@ -194,28 +345,19 @@ impl PlayClock {
     }
 
     pub fn set_base_pts(&self, pts_us: i64) {
-        self.base_pts_us.store(pts_us, Ordering::Relaxed);
-        self.anchor_mono_ns.store(monotonic_nanos(), Ordering::Relaxed);
+        self.reanchor_audio_pos(pts_us);
     }
 
     pub fn note_written(&self, bytes: u64, pts_us: i64) {
         self.written_bytes.fetch_add(bytes, Ordering::Relaxed);
-        self.last_pts_us.store(pts_us, Ordering::Relaxed);
-    }
-
-    fn note_played(&self, bytes: u64) {
-        self.played_bytes.fetch_add(bytes, Ordering::Relaxed);
+        let _ = (bytes, pts_us);
     }
 
     pub fn reseek_to(&self, base_pts_us: i64) {
         self.hw_base.store(0, Ordering::Relaxed);
         self.hw_time_ns.store(0, Ordering::Relaxed);
         self.silence_base.store(0, Ordering::Relaxed);
-        self.played_bytes.store(0, Ordering::Relaxed);
-        self.written_bytes.store(0, Ordering::Relaxed);
-        self.last_pts_us.store(base_pts_us, Ordering::Relaxed);
-        self.base_pts_us.store(base_pts_us, Ordering::Relaxed);
-        self.anchor_mono_ns.store(monotonic_nanos(), Ordering::Relaxed);
+        self.reanchor_audio_pos(base_pts_us);
     }
 
     pub fn sample_rate(&self) -> u64 {
@@ -225,17 +367,19 @@ impl PlayClock {
     pub fn set_paused(&self, p: bool) {
         let was = self.paused.swap(p, Ordering::Relaxed);
         if p {
-            // 进入暂停：冻结 base_pts_us 为当前时刻，清锚点
+            // 进入暂停：把当前真实播放位置冻结到 last_pts_us
             if !was {
                 let cur = self.position_us();
-                self.base_pts_us.store(cur.max(0), Ordering::Relaxed);
-                self.anchor_mono_ns.store(0, Ordering::Relaxed);
+                self.last_pts_us.store(cur.max(0), Ordering::Relaxed);
             }
         } else {
-            // 恢复播放：重新以当前墙钟起锚，硬件基准清零重锚
+            // 恢复播放：以冻结位置为基点继续累计真实播放帧
+            let cur = self.last_pts_us.load(Ordering::Relaxed).max(0);
+            self.base_pts_us.store(cur, Ordering::Relaxed);
+            self.played_frames_since_seek.store(0, Ordering::Relaxed);
+            self.last_cb_frames.store(0, Ordering::Relaxed);
+            self.last_cb_mono_ns.store(monotonic_nanos(), Ordering::Relaxed);
             self.hw_base.store(0, Ordering::Relaxed);
-            self.last_ts_query_ns.store(0, Ordering::Relaxed);
-            self.anchor_mono_ns.store(monotonic_nanos(), Ordering::Relaxed);
         }
     }
 
@@ -261,7 +405,50 @@ struct CbCtx {
     clock: Arc<PlayClock>,
     underruns: Arc<AtomicU64>,
     channels: usize,
+    sample_rate: u32,
     closed: AtomicBool,
+    last_out_silent: AtomicBool,
+}
+
+/// 音频输出安全阀：若 Ring 队首 PCM 的 PTS 与视频画面差距过大（seek 残留、外部重锚、快进阈值触发），
+/// 丢弃未播出的多余片段让声音追上画面，保证音画对齐且绝不播放错位内容。
+/// 返回是否执行了对齐动作。
+fn apply_safety_valve(ring: &Mutex<Ring>, clock: &PlayClock, sample_rate: u32, channels: usize) -> bool {
+    if !clock.is_video_master() || clock.is_paused() || clock.is_fg_catchup() {
+        return false;
+    }
+    let v_target = clock.video_target_us();
+    if v_target < 0 {
+        return false;
+    }
+    let mut r = match ring.lock() {
+        Ok(g) => g,
+        Err(e) => e.into_inner(),
+    };
+    let sr = sample_rate.max(1) as i64;
+    let internal_delay_us = clock.internal_delay_us.load(Ordering::Relaxed);
+    let Some(head_pts) = r.head_pts_us(sample_rate as u64) else {
+        return false;
+    };
+    let lag_us = v_target - head_pts;
+    // 音频明显落后于画面（如画面恢复后音频还在放很久以前的缓冲）：丢弃未播 PCM 追上画面
+    if lag_us > 260_000 {
+        let skip_us = lag_us - 60_000;
+        let before = r.len();
+        r.skip_duration_us(skip_us, sample_rate as u64);
+        let skipped = before - r.len();
+        let skipped_us = (skipped as i64 / (channels.max(1) * 2) as i64) * 1_000_000 / sr;
+        if let Some(new_head) = r.head_pts_us(sample_rate as u64) {
+            clock.reanchor_audio_pos((new_head - internal_delay_us).max(0));
+        }
+        crate::mxprobe::log_public(&format!(
+            "[AVGate] 安全阀触发：音频落后视频 {}ms，丢弃 {}ms 未播 PCM 追赶 (next_pts={}ms, v={}ms)",
+            lag_us / 1000, skipped_us / 1000,
+            r.head_pts_us(sample_rate as u64).unwrap_or(0) / 1000, v_target / 1000
+        ));
+        return true;
+    }
+    false
 }
 
 unsafe extern "C" fn audio_data_cb(
@@ -289,25 +476,109 @@ unsafe extern "C" fn audio_data_cb(
         return ffi::AAUDIO_CALLBACK_RESULT_CONTINUE as i32;
     }
 
-    let bytes = (num_frames as usize) * ctx.channels * 2;
+    let total_frames = num_frames as usize;
+    let bytes = total_frames * ctx.channels * 2;
     let out = std::slice::from_raw_parts_mut(audio_data as *mut u8, bytes);
 
     if ctx.clock.is_paused() {
         out.fill(0);
+        ctx.last_out_silent.store(true, Ordering::Relaxed);
         return ffi::AAUDIO_CALLBACK_RESULT_CONTINUE as i32;
     }
 
-    // 临界区仅为几微秒的 memcpy，直接拿互斥锁避免 try_lock 失败整段丢弃一个 burst（咔哒爆音）
-    let got = match ctx.ring.lock() {
-        Ok(mut r) => r.pop(out),
-        Err(e) => e.into_inner().pop(out),
+    // 精确 PCM 水位门控（音频追视频的核心）：
+    // PCM 被 pop 进 AAudio 后，还需排完 AAudio 内部缓冲（实测约 200~500ms）才从喇叭出声。
+    // 只有「这段 PCM 从喇叭发声的时刻」画面预计已走到 head_pts 才允许放行：
+    //   预计发声时刻画面位置 ≈ video_target_now + internal_delay
+    // 若 head_pts 超过该预计位置 + 25ms 余量，则把 PCM 留在 Ring 里等画面，声音自然停等，绝不提前唱。
+    let gate_max_us = if ctx.clock.is_video_master() && !ctx.clock.is_fg_catchup() {
+        let v = ctx.clock.video_target_us();
+        if v >= 0 {
+            Some(v + ctx.clock.internal_delay_us.load(Ordering::Relaxed) + 25_000)
+        } else {
+            None
+        }
+    } else {
+        None
     };
 
-    if got < bytes {
-        out[got..].fill(0);
-        ctx.underruns.fetch_add(1, Ordering::Relaxed);
+    let mut popped_frames = 0usize;
+    let mut partial_end = false;
+    {
+        let mut r = match ctx.ring.lock() {
+            Ok(g) => g,
+            Err(e) => e.into_inner(),
+        };
+        let mut allow_frames = total_frames;
+        if let Some(limit_pts) = gate_max_us {
+            if let Some(head_pts) = r.head_pts_us(ctx.sample_rate as u64) {
+                let allow_us = limit_pts - head_pts;
+                if allow_us <= 0 {
+                    allow_frames = 0;
+                } else {
+                    let af = (allow_us * ctx.sample_rate as i64 / 1_000_000) as usize;
+                    allow_frames = af.min(total_frames);
+                }
+            }
+        }
+        let allow_bytes = allow_frames * ctx.channels * 2;
+        let got = if allow_bytes > 0 {
+            r.pop(&mut out[..allow_bytes])
+        } else {
+            0
+        };
+        popped_frames = got / (ctx.channels * 2);
+        if got < bytes {
+            out[got..].fill(0);
+            partial_end = allow_frames < total_frames && popped_frames > 0;
+            if popped_frames == 0 {
+                ctx.underruns.fetch_add(1, Ordering::Relaxed);
+            }
+        }
     }
-    ctx.clock.note_played(got as u64);
+
+    // 2ms 短淡入淡出：在「出声 ↔ 等待静音」切换边界平滑过渡，杜绝门控开关产生咔哒爆音
+    let sr = ctx.sample_rate.max(1) as usize;
+    let fade_frames = (sr / 500).min(popped_frames.max(1)).min(256);
+    if popped_frames > 0 {
+        let was_silent = ctx.last_out_silent.load(Ordering::Relaxed);
+        if was_silent {
+            for f in 0..fade_frames {
+                let gain = f as f32 / fade_frames as f32;
+                for c in 0..ctx.channels {
+                    let idx = (f * ctx.channels + c) * 2;
+                    let v = i16::from_le_bytes([out[idx], out[idx + 1]]);
+                    let scaled = (v as f32 * gain) as i16;
+                    let b = scaled.to_le_bytes();
+                    out[idx] = b[0];
+                    out[idx + 1] = b[1];
+                }
+            }
+        }
+        if partial_end {
+            for f in 0..fade_frames {
+                let pos = popped_frames - 1 - f;
+                let gain = f as f32 / fade_frames as f32;
+                for c in 0..ctx.channels {
+                    let idx = (pos * ctx.channels + c) * 2;
+                    let v = i16::from_le_bytes([out[idx], out[idx + 1]]);
+                    let scaled = (v as f32 * gain) as i16;
+                    let b = scaled.to_le_bytes();
+                    out[idx] = b[0];
+                    out[idx + 1] = b[1];
+                }
+            }
+        }
+    }
+    ctx.last_out_silent.store(popped_frames == 0 || partial_end, Ordering::Relaxed);
+
+    let now_ns = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos() as i64)
+        .unwrap_or(0);
+    // 用单调时钟更准：复用 PlayClock 内部时钟基准无关的回调间隔测量
+    ctx.clock.note_cb_played(popped_frames as i64, num_frames as i64, monotonic_nanos());
+    let _ = now_ns;
 
     ffi::AAUDIO_CALLBACK_RESULT_CONTINUE as i32
 }
@@ -316,6 +587,8 @@ pub struct AudioOutput {
     ring: Arc<Mutex<Ring>>,
     pub clock: Arc<PlayClock>,
     underruns: Arc<AtomicU64>,
+    sample_rate: u32,
+    channels: u32,
     stream_ptr: Mutex<usize>,
     cb_ptr: Mutex<usize>,
 }
@@ -329,7 +602,7 @@ impl AudioOutput {
         // 4 秒 PCM 环形缓冲：让音频余粮足以扛住边下边播的网络/解码抖动
         let capacity = (sample_rate as usize) * bytes_per_frame * 4;
 
-        let ring = Arc::new(Mutex::new(Ring::new(capacity)));
+        let ring = Arc::new(Mutex::new(Ring::new(capacity, bytes_per_frame)));
         let clock = PlayClock::new();
         clock.set_format(sample_rate, channel_count, 2);
         let underruns = Arc::new(AtomicU64::new(0));
@@ -339,7 +612,9 @@ impl AudioOutput {
             clock: clock.clone(),
             underruns: underruns.clone(),
             channels: channel_count as usize,
+            sample_rate,
             closed: AtomicBool::new(false),
+            last_out_silent: AtomicBool::new(true),
         });
         let cb_raw = Box::into_raw(cb_ctx);
 
@@ -394,9 +669,14 @@ impl AudioOutput {
             // 内部缓冲水位设为 ~200ms（不依赖 burst，因为共享模式下 getFramesPerBurst 可能返回异常大值 24000）
             let target_buf = sample_rate as i32 / 5;
             ffi::AAudioStream_setBufferSizeInFrames(stream, target_buf);
-            let real_buf = ffi::AAudioStream_getBufferSizeInFrames(stream);
+            let real_buf = ffi::AAudioStream_getBufferSizeInFrames(stream).max(0);
+            clock.internal_delay_us.store(
+                (real_buf as i64) * 1_000_000 / (sample_rate.max(1) as i64),
+                Ordering::Relaxed,
+            );
             crate::mxprobe::log_public(&format!(
-                "[Audio] AAudio burst={burst} 内部缓冲目标={target_buf} 实际={real_buf}帧"
+                "[Audio] AAudio burst={burst} 内部缓冲目标={target_buf} 实际={real_buf}帧 (延迟补偿={}ms)",
+                clock.internal_delay_us.load(Ordering::Relaxed) / 1000
             ));
 
             let start_status = ffi::AAudioStream_requestStart(stream);
@@ -416,6 +696,8 @@ impl AudioOutput {
                 ring,
                 clock,
                 underruns,
+                sample_rate,
+                channels: channel_count,
                 stream_ptr: Mutex::new(stream as usize),
                 cb_ptr: Mutex::new(cb_raw as usize),
             })
@@ -475,11 +757,16 @@ impl AudioOutput {
 
     pub fn write(&self, pcm: &[u8], pts_us: i64) -> usize {
         let n = match self.ring.lock() {
-            Ok(mut r) => r.push(pcm),
-            Err(e) => e.into_inner().push(pcm),
+            Ok(mut r) => r.push(pcm, pts_us),
+            Err(e) => e.into_inner().push(pcm, pts_us),
         };
         self.clock.note_written(n as u64, pts_us);
         n
+    }
+
+    /// 运行一次音频对齐安全阀（由解码/同步调度定期调用，避免在音频回调里打日志）
+    pub fn tick_safety_valve(&self) {
+        apply_safety_valve(&self.ring, &self.clock, self.sample_rate, self.channels as usize);
     }
 
     pub fn buffered(&self) -> u64 {

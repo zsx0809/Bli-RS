@@ -44,8 +44,11 @@
         <activity
             android:name="android.app.NativeActivity"
             android:label="@string/app_name"
-            android:configChanges="orientation|keyboardHidden|screenSize|screenLayout|smallestScreenSize"
+            android:configChanges="orientation|keyboard|keyboardHidden|screenSize|screenLayout|smallestScreenSize|uiMode|locale|layoutDirection|density|fontScale|navigation|touchscreen"
             android:windowSoftInputMode="adjustResize"
+            android:launchMode="singleTask"
+            android:alwaysRetainTaskState="true"
+            android:clearTaskOnLaunch="false"
             android:exported="true">
 
             <!-- 指定 Native 动态库名称：libbli_rs.so -> bli_rs -->

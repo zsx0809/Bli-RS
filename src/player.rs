@@ -203,6 +203,43 @@ fn report_fail_for(window: &slint::Weak<AppWindow>, session: u64, msg: String) {
 static IN_BACKGROUND: AtomicBool = AtomicBool::new(false);
 /// 进后台时是否主动停掉了视频解码器（回前台只在这种情况下才重建，避免重复叠解码器）
 static VIDEO_STOPPED_BY_BG: AtomicBool = AtomicBool::new(false);
+/// 当前 Activity 窗口是否收到了真正的 MainEvent::Destroy（区别于后台 Stop 或异常退出事件循环）
+static WINDOW_DESTROYED_FLAG: AtomicBool = AtomicBool::new(false);
+/// Activity 重建时标记「正在保活迁移播放会话到新窗口」，防止 Start 与新窗口绑定互相抢重建
+static REBUILDING_WINDOW_SESSION: AtomicBool = AtomicBool::new(false);
+
+/// 保存最新的 AndroidApp（Activity 重建后是新的实例），供 Surface 切到新窗口使用
+static ACTIVE_ANDROID_APP: Mutex<Option<slint::android::AndroidApp>> = Mutex::new(None);
+
+pub fn is_in_background() -> bool {
+    IN_BACKGROUND.load(Ordering::SeqCst)
+}
+
+/// 当前是否有正在播放/存活的后台会话（用于区分「用户在首页返回退出 App」与「Activity 被异常重建」）
+pub fn has_live_session() -> bool {
+    AUDIO_CLOCK
+        .lock()
+        .ok()
+        .and_then(|g| g.clone())
+        .map(|c| !c.is_dead())
+        .unwrap_or(false)
+        && !current_bvid().is_empty()
+}
+
+pub fn take_window_destroy_flag() -> bool {
+    WINDOW_DESTROYED_FLAG.swap(false, Ordering::SeqCst)
+}
+
+pub fn on_destroy_event() {
+    crate::mxprobe::log_public("[Lifecycle] 收到 Destroy：当前窗口实例即将销毁");
+    WINDOW_DESTROYED_FLAG.store(true, Ordering::SeqCst);
+}
+
+pub fn note_android_app_for_rebuild(app: slint::android::AndroidApp) {
+    if let Ok(mut g) = ACTIVE_ANDROID_APP.lock() {
+        *g = Some(app);
+    }
+}
 
 pub fn on_lifecycle(kind: &str) {
     let to_background = kind == "Pause" || kind == "Stop";
@@ -211,6 +248,11 @@ pub fn on_lifecycle(kind: &str) {
     if to_background {
         if !IN_BACKGROUND.swap(true, Ordering::SeqCst) {
             crate::mxprobe::log_public("[Lifecycle] 进入后台：停视频解码，保留音频");
+            // 后台无画面，切回「音频时钟」模式，音频按自身节奏自然播放
+            if let Some(ref clk) = AUDIO_CLOCK.lock().ok().and_then(|g| g.clone()) {
+                clk.set_video_master(false);
+                clk.set_fg_catchup(false);
+            }
             let mut stopped_any = false;
             if let Ok(mut cur) = CURRENT.lock() {
                 if let Some(mut d) = cur.take() {
@@ -243,6 +285,15 @@ pub fn on_lifecycle(kind: &str) {
                 crate::video_surface::set_visible(true);
             }
             VIDEO_STOPPED_BY_BG.store(false, Ordering::SeqCst);
+            // 只是短暂 Pause/Resume（如权限弹框）：若原先在播且非回后台追赶，恢复前台「音频追视频」
+            if !was_bg {
+                if let Some(ref clk) = AUDIO_CLOCK.lock().ok().and_then(|g| g.clone()) {
+                    if !clk.is_paused() {
+                        clk.set_fg_catchup(false);
+                        clk.set_video_master(true);
+                    }
+                }
+            }
             return;
         }
 
@@ -326,6 +377,20 @@ fn resume_video_after_background() {
             resume_pos_us / 1000, clock_paused
         ));
 
+        // 取「此刻」最新音频位置 seek（不能用在等 Surface 之前抓的旧快照，否则等了几秒后画面一起步就落后音频好几秒）
+        let fresh_audio_us = clock
+            .as_ref()
+            .map(|c| c.audio_position_us())
+            .filter(|&p| p > 0)
+            .unwrap_or(resume_pos_us);
+        // 后台/回前台瞬间采用「视频追音频」追赶模式：画面 seek 到音频当前位置并快速追齐，对齐后切回前台「音频追视频」
+        if let Some(ref c) = clock {
+            if !clock_paused {
+                c.set_video_master(false);
+                c.set_fg_catchup(true);
+            }
+        }
+
         let dec = crate::video_decoder::VideoDecoder::start(
             buffer,
             clock.clone(),
@@ -339,9 +404,28 @@ fn resume_video_after_background() {
         );
         if clock_paused {
             dec.controls.set_paused(true);
+        } else if let Some(ref c) = clock {
+            c.set_paused(false);
         }
-        if resume_pos_us > 0 {
-            dec.controls.request_seek(resume_pos_us);
+        dec.controls.duration_us.store(dur, Ordering::SeqCst);
+        if fresh_audio_us > 0 {
+            dec.controls.request_seek(fresh_audio_us);
+        }
+        // 超时兜底：若目标区间下载迟迟未到，3.5s 后无论如何交棒回前台「音频追视频」，不让画面长时间处在丢帧追赶态
+        if let Some(ref c) = clock {
+            let clk_timeout = c.clone();
+            let sess_for_to = session;
+            std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(3500));
+                if PLAY_SESSION.load(Ordering::SeqCst) == sess_for_to
+                    && !IN_BACKGROUND.load(Ordering::SeqCst)
+                    && clk_timeout.is_fg_catchup()
+                {
+                    clk_timeout.set_fg_catchup(false);
+                    clk_timeout.set_video_master(true);
+                    crate::mxprobe::log_public("[AVSync] 回前台追赶超时兜底(3.5s)，切回前台音频追视频");
+                }
+            });
         }
 
         if PLAY_SESSION.load(Ordering::SeqCst) != session
@@ -377,31 +461,83 @@ pub fn stop_play() {
     crate::video_surface::hide_surface();
 }
 
-/// Activity 被系统销毁重建后，新窗口进来时复位所有进程级播放/评论状态。
+/// Activity 被系统销毁重建后，新窗口进来时的处理。
 ///
-/// 为什么必须做：android-activity 的 NativeActivity 在重建后会在**新线程**
-/// 重新调一次 android_main。Slint 的上下文是 thread_local，所以新线程能
-/// 正常建起新窗口；但本模块的 static（PLAY_SESSION、COMMENT_STATE、
-/// IN_BACKGROUND、CURRENT/AUDIO_DECODER 等）都是**进程级**的，还带着
-/// 上一个死窗口时代的状态。不复位会出现：
-///   - COMMENT_STATE.in_flight 卡在 true → 评论翻页永远被挡
-///   - IN_BACKGROUND 卡在 true → 回前台不重建视频解码器
-///   - CURRENT/AUDIO_DECODER 留着指向旧窗口的实例 → 白白占着音频设备
+/// 核心原则：**绝不能把「Activity 重建」等同于「用户退出视频回主页」**！
+/// 曾经这里无条件 stop_current() + PLAY_SESSION++ + 新建默认主页窗口，导致只要后台切回时
+/// Activity 因任何原因重建（配置变更、任务栈叠了新实例、Slint 事件循环异常退出），
+/// 正在播放的视频就会瞬间中断、用户被弹回首页 —— 而后台音频还在响到那一刻才被掐掉。
 pub fn reset_for_new_window() {
-    crate::mxprobe::log_public("[Window] 新窗口进入，复位进程级播放/评论状态");
+    // 正在后台存活播放的会话判定：有活着的音频时钟，且未超出时长末尾
+    let clock_opt = AUDIO_CLOCK.lock().ok().and_then(|g| g.clone());
+    let audio_alive = clock_opt
+        .as_ref()
+        .map(|c| !c.is_dead())
+        .unwrap_or(false);
+    let bvid = current_bvid();
 
-    // 1. 先停掉旧窗口时代残留的解码器 / 音频流 / 下载
+    if audio_alive && !bvid.is_empty() {
+        crate::mxprobe::log_public(&format!(
+            "[Window] Activity 重建 → 进入「保活迁移」：保留音频/下载会话，恢复详情页与新窗口画面 (bvid={bvid})"
+        ));
+        REBUILDING_WINDOW_SESSION.store(true, Ordering::SeqCst);
+
+        // 1. 只停挂在旧窗口上的视频解码器；音频解码器、AAudio 输出、下载全部继续跑！
+        if let Ok(mut cur) = CURRENT.lock() {
+            if let Some(mut d) = cur.take() {
+                d.stop();
+            }
+        }
+        // 2. 旧 SurfaceView 属于旧 Activity 窗口，丢弃引用以便在新窗口重建
+        crate::video_surface::reset_for_new_window();
+        BG_RESUME_GEN.fetch_add(1, Ordering::SeqCst);
+
+        // 3. 注意：绝不能递增 PLAY_SESSION，也不能 cancel 下载！
+        //    只递增 POLLER_GEN / COMMENT_GEN，让旧窗口弱引用（属于旧 Slint 线程）的回调自然失效，随后在新窗口重开。
+        POLLER_GEN.fetch_add(1, Ordering::SeqCst);
+        let keep_sort = COMMENT_STATE.lock().map(|g| g.sort).unwrap_or(1);
+        COMMENT_GEN.fetch_add(1, Ordering::SeqCst);
+        if let Ok(mut g) = COMMENT_STATE.lock() {
+            *g = CommentPage {
+                sort: keep_sort,
+                gen: COMMENT_GEN.load(Ordering::SeqCst),
+                ..CommentPage::default()
+            };
+        }
+
+        // 4. 新窗口默认处于前台（系统即将发 Start/Resume/InitWindow）
+        IN_BACKGROUND.store(false, Ordering::SeqCst);
+        VIDEO_STOPPED_BY_BG.store(true, Ordering::SeqCst);
+
+        // 5. 界面恢复在 lib.rs 中创建好新 main_window 后调用 attach_detail_to_window(&main_window) 执行
+        //    （此时新 Weak 绑定在当前新 Slint 线程，线程亲和性正确）。
+        let _ = clock_opt;
+
+        // 延迟一拍把 REBUILDING_WINDOW_SESSION 放下，让随后到达的 Start 负责画面解码器重建
+        std::thread::spawn(|| {
+            std::thread::sleep(std::time::Duration::from_millis(1500));
+            REBUILDING_WINDOW_SESSION.store(false, Ordering::SeqCst);
+            // 若 1.5s 后仍在前台但没有视频解码器（例如 Start 早于窗口创建），主动触发一次画面恢复
+            if !IN_BACKGROUND.load(Ordering::SeqCst)
+                && CURRENT.lock().map(|c| c.is_none()).unwrap_or(false)
+            {
+                crate::mxprobe::log_public("[Window] 保活迁移补触发前台视频重建");
+                resume_video_after_background();
+            }
+        });
+        return;
+    }
+
+    // ---- 无活跃播放会话：走原来的干净重置 ----
+    crate::mxprobe::log_public("[Window] 新窗口进入，无活跃播放会话，复位进程级状态");
     stop_current();
-    // 旧 SurfaceView 挂在已销毁的 Activity 窗口上，引用必须丢弃
     crate::video_surface::reset_for_new_window();
 
-    // 2. 会话与代数：让旧窗口时代所有在飞的请求/线程全部失效
     PLAY_SESSION.fetch_add(1, Ordering::SeqCst);
     POLLER_GEN.fetch_add(1, Ordering::SeqCst);
     BG_RESUME_GEN.fetch_add(1, Ordering::SeqCst);
     COMMENT_GEN.fetch_add(1, Ordering::SeqCst);
 
-    // 3. 评论分页状态整个清空
     let keep_sort = COMMENT_STATE.lock().map(|g| g.sort).unwrap_or(1);
     if let Ok(mut g) = COMMENT_STATE.lock() {
         *g = CommentPage {
@@ -411,12 +547,10 @@ pub fn reset_for_new_window() {
         };
     }
 
-    // 4. 生命周期标志复位：新窗口就是前台
     IN_BACKGROUND.store(false, Ordering::SeqCst);
     VIDEO_STOPPED_BY_BG.store(false, Ordering::SeqCst);
     USER_WANTS_PLAY.store(false, Ordering::SeqCst);
 
-    // 5. 上一个视频的上下文清掉，避免新窗口误用
     CURRENT_AID.store(0, Ordering::SeqCst);
     CURRENT_CID.store(0, Ordering::SeqCst);
     CURRENT_OWNER.store(0, Ordering::SeqCst);
@@ -446,6 +580,210 @@ pub fn reset_for_new_window() {
             c.store(true, Ordering::SeqCst);
         }
     }
+}
+
+/// Activity 重建保活迁移后：在新窗口上回填「详情页」界面数据，绝不落回 `app_mode = 0` 主页。
+/// 注意本函数在 `android_main`（新 Slint UI 线程）中被同步调用，使用 `main_window` 直接赋值属性。
+pub fn attach_detail_to_window(main_window: &AppWindow) {
+    let bvid = current_bvid();
+    if bvid.is_empty() {
+        return;
+    }
+    let has_session = AUDIO_CLOCK
+        .lock()
+        .ok()
+        .and_then(|g| g.clone())
+        .map(|c| !c.is_dead())
+        .unwrap_or(false);
+    if !has_session {
+        return;
+    }
+    let session = PLAY_SESSION.load(Ordering::SeqCst);
+    let dur = DURATION_US.load(Ordering::SeqCst);
+    let pos_us = LAST_KNOWN_VIDEO_PTS_US.load(Ordering::SeqCst).max(0);
+    let is_paused = AUDIO_CLOCK
+        .lock()
+        .ok()
+        .and_then(|g| g.clone())
+        .map(|c| c.is_paused())
+        .unwrap_or(false);
+    let has_decoder = CURRENT.lock().map(|c| c.is_some()).unwrap_or(false);
+
+    main_window.set_app_mode(1);
+    main_window.set_detail_return_mode(0);
+    main_window.set_awaiting_play(false);
+    main_window.set_play_paused(is_paused);
+    main_window.set_playback_started(true);
+    main_window.set_set_audio_only(crate::settings::get_bool("audio_only", false));
+
+    let labels: Vec<String> = std::iter::once("自动".to_string())
+        .chain(
+            QUALITY_LIST
+                .lock()
+                .map(|g| g.iter().map(|(_, l)| l.clone()).collect::<Vec<_>>())
+                .unwrap_or_default()
+                .into_iter(),
+        )
+        .collect();
+    if !labels.is_empty() {
+        let model: Vec<slint::SharedString> = labels.iter().map(|s| s.as_str().into()).collect();
+        main_window.set_quality_options(ModelRc::new(VecModel::from(model)));
+    }
+    main_window.set_quality_index(QUALITY_LIST_INDEX.load(Ordering::SeqCst) as i32);
+
+    let mut detail = main_window.get_current_detail();
+    detail.bvid = bvid.clone().into();
+    detail.is_ready = true;
+    main_window.set_current_detail(detail);
+
+    if dur > 0 {
+        main_window.set_play_time_total(fmt_time(dur / 1_000_000).into());
+        main_window.set_play_time_current(fmt_time(pos_us / 1_000_000).into());
+        main_window.set_play_progress((pos_us as f64 / dur as f64).clamp(0.0, 1.0) as f32);
+    }
+
+    // 重挂进度轮询到新窗口弱引用（新线程上创建的 Weak，线程亲和性正确）
+    if dur > 0 {
+        spawn_progress_poller(main_window.as_weak(), session, dur);
+    }
+
+    // 后台拉取该 bvid 的标题/简介/UP 主/封面/评论/相关推荐元数据并回填到当前全局窗口（仅展示，不重启播放！）
+    let bvid_c = bvid.clone();
+    std::thread::spawn(move || {
+        let Some(client) = crate::client() else { return };
+        if let Ok(d) = crate::block_on(client.video_detail(&bvid_c)) {
+            let aid = d.aid;
+            let owner_mid = d.owner_mid;
+            let is_vert = d.is_vertical;
+            let pic_url = d.pic.clone();
+            let face_url = d.owner_face.clone();
+            let title = d.title.clone();
+            let desc = d.desc.clone();
+            let author = d.owner_name.clone();
+            let views = d.views_str();
+            let danmaku = d.danmaku_str();
+            let likes = d.likes_str();
+            let coins = d.coins_str();
+            let favorites = d.favorites_str();
+            let shares = d.shares_str();
+            let pubdate = d.pubdate_str();
+            let bvid_match = bvid_c.clone();
+
+            crate::video_surface::run_on_ui_thread(move || {
+                crate::video_surface::setup_on_main_thread();
+                let ao = crate::settings::get_bool("audio_only", false);
+                if !ao {
+                    crate::video_surface::set_visible(true);
+                }
+                crate::video_surface::set_adaptive_layout(is_vert);
+            });
+
+            if let Some(ui_w) = crate::login::global_window() {
+                let _ = ui_w.upgrade_in_event_loop(move |ui| {
+                    if current_bvid() != bvid_match {
+                        return;
+                    }
+                    let mut cur = ui.get_current_detail();
+                    if cur.title.is_empty() || cur.title.starts_with("正在获取") || cur.bvid != bvid_match.as_str() {
+                        cur.bvid = bvid_match.as_str().into();
+                    }
+                    cur.title = title.into();
+                    cur.desc = desc.into();
+                    cur.author = author.into();
+                    cur.views = views.into();
+                    cur.danmaku = danmaku.into();
+                    cur.likes = likes.into();
+                    cur.coins = coins.into();
+                    cur.favorites = favorites.into();
+                    cur.shares = shares.into();
+                    cur.pubdate = pubdate.into();
+                    cur.is_vertical = is_vert;
+                    cur.is_ready = true;
+                    ui.set_current_detail(cur);
+                });
+            }
+
+            if !pic_url.is_empty() {
+                if let Some((w, h, rgba)) = fetch_rgba_rect(&pic_url) {
+                    if let Some(ui_w) = crate::login::global_window() {
+                        let bm = bvid_c.clone();
+                        let _ = ui_w.upgrade_in_event_loop(move |ui| {
+                            if current_bvid() != bm {
+                                return;
+                            }
+                            let mut cur = ui.get_current_detail();
+                            cur.cover = Image::from_rgba8(SharedPixelBuffer::<Rgba8Pixel>::clone_from_slice(&rgba, w, h));
+                            ui.set_current_detail(cur);
+                        });
+                    }
+                }
+            }
+            if !face_url.is_empty() {
+                if let Some((w, h, rgba)) = fetch_rgba_square(&face_url) {
+                    if let Some(ui_w) = crate::login::global_window() {
+                        let bm = bvid_c.clone();
+                        let _ = ui_w.upgrade_in_event_loop(move |ui| {
+                            if current_bvid() != bm {
+                                return;
+                            }
+                            let mut cur = ui.get_current_detail();
+                            cur.author_face = Image::from_rgba8(SharedPixelBuffer::<Rgba8Pixel>::clone_from_slice(&rgba, w, h));
+                            ui.set_current_detail(cur);
+                        });
+                    }
+                }
+            }
+            if aid > 0 {
+                let session_now = PLAY_SESSION.load(Ordering::SeqCst);
+                if let Some(ui_w) = crate::login::global_window() {
+                    spawn_comment_load(ui_w, client.clone(), aid, owner_mid, session_now);
+                }
+            }
+            spawn_related_load_for_current(client.clone(), bvid_c.clone());
+        }
+    });
+    let _ = has_decoder;
+}
+
+/// 仅重新拉取相关推荐并写入全局 CURRENT_RELATED（用于新窗口相关推荐展示，不强求旧 thread_local 模型）
+fn spawn_related_load_for_current(client: bli_protocol::BiliClient, bvid: String) {
+    std::thread::spawn(move || {
+        if let Ok(related) = crate::block_on(client.related_videos(&bvid)) {
+            let raw_rel: Vec<RawRelated> = related
+                .into_iter()
+                .map(|r| RawRelated {
+                    bvid: r.bvid,
+                    title: r.title,
+                    author: r.author,
+                    views: r.views,
+                    danmaku: r.danmaku,
+                    duration: r.duration,
+                    cover_url: r.cover_url,
+                })
+                .collect();
+            if let Ok(mut g) = CURRENT_RELATED.lock() {
+                *g = raw_rel.clone();
+            }
+            if let Some(ui_w) = crate::login::global_window() {
+                let ui_list: Vec<RelatedVideoData> = raw_rel
+                    .into_iter()
+                    .map(|r| RelatedVideoData {
+                        bvid: r.bvid.as_str().into(),
+                        title: r.title.as_str().into(),
+                        author: r.author.as_str().into(),
+                        views: r.views.as_str().into(),
+                        danmaku: r.danmaku.as_str().into(),
+                        duration: r.duration.as_str().into(),
+                        cover: Image::default(),
+                        cover_url: r.cover_url.as_str().into(),
+                    })
+                    .collect();
+                let _ = ui_w.upgrade_in_event_loop(move |ui| {
+                    ui.set_related_videos(ModelRc::new(VecModel::from(ui_list)));
+                });
+            }
+        }
+    });
 }
 
 /// 播放指定 bvid 并切换到二级页面。
@@ -1181,6 +1519,13 @@ fn start_playback(
         }
     }
 
+    // 前台正常起播：采用「视频为主、音频追视频」模式（画面按自身节拍平滑播放，音频门控贴画面，绝不因下载慢丢画面帧）
+    if let Some(ref clk) = shared_clock {
+        clk.set_video_target(LAST_KNOWN_VIDEO_PTS_US.load(Ordering::Relaxed).max(0));
+        clk.set_fg_catchup(false);
+        clk.set_video_master(!crate::settings::get_bool("audio_only", false));
+    }
+
     crate::mxprobe::log_public(&format!("[Player] 启动解码器: session={my_session}, path={}", path.display()));
     let clock_for_first_frame = shared_clock.clone();
     let dec = crate::video_decoder::VideoDecoder::start(
@@ -1207,13 +1552,13 @@ fn start_playback(
         },
     );
 
-    // 音频超时兜底：1.5 秒后若视频首帧仍未出来（例如弱网下载慢），先放开音频
+    // 音频超时兜底：仅非前台音频追视频模式下才在 1.5s 后硬放开音频；前台音频追视频模式下由门控自动随首帧走
     if let Some(ref clk) = shared_clock {
         let clk_timeout = clk.clone();
         let audio_to_sess = my_session;
         std::thread::spawn(move || {
             std::thread::sleep(std::time::Duration::from_millis(1500));
-            if PLAY_SESSION.load(Ordering::SeqCst) == audio_to_sess {
+            if PLAY_SESSION.load(Ordering::SeqCst) == audio_to_sess && !clk_timeout.is_video_master() {
                 clk_timeout.set_paused(false);
             }
         });
@@ -3058,6 +3403,11 @@ pub fn toggle_play(window: slint::Weak<AppWindow>) {
         }
     }
     if let Some(ref c) = clk_opt {
+        if !target_paused && !IN_BACKGROUND.load(Ordering::SeqCst) {
+            // 前台手动恢复播放：直接进入「音频追视频」，无需丢帧追赶
+            c.set_fg_catchup(false);
+            c.set_video_master(true);
+        }
         c.set_paused(target_paused);
     }
     let new_paused = Some(target_paused);

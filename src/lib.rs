@@ -1,5 +1,8 @@
 pub use slint::ComponentHandle;
 
+#[cfg(target_os = "android")]
+use std::time::Duration;
+
 pub fn bli_stream_ua() -> &'static str {
     bli_protocol::api::STREAM_UA
 }
@@ -301,36 +304,33 @@ struct Palette {
 #[cfg(target_os = "android")]
 #[no_mangle]
 fn android_main(app: slint::android::AndroidApp) {
+    // 自定义 panic hook：把任何 panic 的完整信息（文件、行号、内容）落盘到 bli.log。
+    // 之前 android-activity 的 catch_unwind 只在后台线程打 logcat，且 Activity 被 finish 后很难抓到，
+    // 导致「切回前台退回主页并中断播放」的根因一度无从考证。现在所有 panic 100% 留痕。
+    static HOOK_INSTALLED: std::sync::Once = std::sync::Once::new();
+    HOOK_INSTALLED.call_once(|| {
+        let default_hook = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            let msg = info.to_string();
+            let loc = info
+                .location()
+                .map(|l| format!("{}:{}", l.file(), l.line()))
+                .unwrap_or_default();
+            crate::mxprobe::log_public(&format!("[PANIC] {msg} @ {loc}"));
+            default_hook(info);
+        }));
+    });
+
     // 用带事件监听的初始化，才能拿到前后台切换。
-    //
-    // 为什么必须监听：切到后台时 Android 会销毁（或至少 detach）
-    // SurfaceView 的 Surface，视频解码器继续往一个失效的 Surface 送帧，
-    // 画面就没了；但音频还在响、下载还在跑 —— 正是"后台只剩封面、
-    // 网络还在动"的成因。
-    //
-    // 正确行为（这也是所有播放器的做法）：
-    //   后台 → 只保音频，视频解码暂停/停止，UI 层不再刷新
-    //   前台 → 视频重新 attach，解码器从**音频时钟当前的位置**续上，
-    //          自然完成音画同步（因为同步逻辑本来就是追音频时钟）
+    // 注意：Slint 的 Platform 只能在首次创建窗口前初始化；如果本进程是「Activity 重建（二次 android_main）」，
+    // 旧的 Slint 窗口与上下文属于旧线程，本函数后面会在新窗口绑定前先处理旧上下文释放。
+    // 保存本 Activity 的 AndroidApp：Activity 重建（二次 android_main）时若还有旧播放会话在跑，
+    // 需要借它把视频生命周期事件从旧 Activity 切到新 Activity（否则新窗口的 Pause/Resume 永远收不到）。
+    player::note_android_app_for_rebuild(app.clone());
+
     slint::android::init_with_event_listener(app.clone(), |event| {
         use slint::android::android_activity::PollEvent;
         if let PollEvent::Main(ev) = event {
-            // 只取事件名，不要 Debug 全文。
-            //
-            // 踩过的坑：之前用 format!("{ev:?}") 直接打，结果 Resume 事件
-            // 的 Debug 输出包含整个 AndroidAppInner（配置、looper 指针、
-            // 窗口状态…）好几 KB 一行，把真正有用的日志全淹了，
-            // 而且每一行都写盘 + 进 logcat，白耗 IO。
-            //
-            // 用 discriminant 式的短名字既可读又便宜。
-            // 只关心这几类，其余一律忽略。
-            //
-            // 为什么不用 match 全枚举变体：android-activity 的 MainEvent
-            // 标了 #[non_exhaustive]，空结构体变体必须写 `{ .. }`，
-            // 而变体列表也不保证稳定。与其跟着版本改，不如只判断
-            // 我们真正要处理的那几个。
-            //
-            // 这也是之前 E0638 的来源：写成 `{}` 会被要求补 `..`。
             use slint::android::android_activity::MainEvent;
             let kind: &'static str = match ev {
                 MainEvent::Start => "Start",
@@ -344,7 +344,11 @@ fn android_main(app: slint::android::AndroidApp) {
             };
 
             crate::mxprobe::log_public(&format!("[Lifecycle] {kind}"));
-            crate::player::on_lifecycle(kind);
+            if kind == "Destroy" {
+                crate::player::on_destroy_event();
+            } else {
+                crate::player::on_lifecycle(kind);
+            }
         }
     })
     .unwrap();
@@ -628,6 +632,8 @@ fn android_main(app: slint::android::AndroidApp) {
 
     // 登记全局窗口弱引用：后台线程（登录轮询、评论回填）要用它写 UI
     login::set_window(main_window.as_weak());
+    // Activity 重建保活场景：若全局还有正在播放的会话，立即把新窗口切回详情页并恢复数据/进度轮询
+    player::attach_detail_to_window(&main_window);
 
     if let Some(client) = login_client.clone() {
         // 从磁盘恢复登录态，并异步校验是否还活着
@@ -820,5 +826,55 @@ fn android_main(app: slint::android::AndroidApp) {
     // 提前启动搜索页封面/头像回填 Timer（绑定 UI 线程事件循环）
     search::ensure_image_pump();
 
-    main_window.run().unwrap();
+    // 事件循环保护：
+    // 只有用户在首页主动按系统返回键（CloseRequested）时，Activity 才会收到 Destroy 正常结束。
+    // 若因 Surface 瞬态失效等导致 run() 返回 Err、或收到非主动退出的退出信号，绝不让 android_main 直接返回
+    // —— 因为 android-activity 在 android_main 返回时会无条件调 ANativeActivity_finish() 杀掉当前 Activity！
+    if let Err(e) = main_window.show() {
+        crate::mxprobe::log_public(&format!("[Window] 初始 show() 失败: {e}"));
+    }
+    let mut quick_retries: u32 = 0;
+    loop {
+        let t0 = std::time::Instant::now();
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(slint::run_event_loop));
+        let ran_for = t0.elapsed();
+        match res {
+            Ok(Ok(())) => {
+                let destroy_flag = player::take_window_destroy_flag();
+                let has_live_session = player::has_live_session();
+                if destroy_flag || !has_live_session {
+                    crate::mxprobe::log_public(&format!(
+                        "[Window] 事件循环结束（destroy={destroy_flag}, live_session={has_live_session}），正常返回"
+                    ));
+                    break;
+                }
+                if ran_for < Duration::from_millis(100) {
+                    // 秒退多半来自队列里残留的旧 Event::Quit：不 sleep，下一轮 poll 即会把残留 Quit 消费干净
+                    quick_retries += 1;
+                    if quick_retries <= 8 {
+                        continue;
+                    }
+                }
+                crate::mxprobe::log_public(
+                    "[Window] 事件循环意外退出（未收到 Destroy 且仍有播放会话），不 finish Activity，尝试恢复",
+                );
+            }
+            Ok(Err(e)) => {
+                crate::mxprobe::log_public(&format!("[Window] run_event_loop() 返回 Err({e})，不退出 android_main，稍后重拉"));
+            }
+            Err(_) => {
+                crate::mxprobe::log_public("[Window] run_event_loop() 发生 panic（已记录详情），稍后重拉事件循环");
+            }
+        }
+        quick_retries = 0;
+        std::thread::sleep(Duration::from_millis(1200));
+        for _ in 0..30 {
+            if !player::is_in_background() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(500));
+        }
+        let _ = android_window::set_translucent_window();
+        let _ = main_window.show();
+    }
 }
