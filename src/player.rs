@@ -1921,15 +1921,15 @@ fn spawn_stream_download(
                     }
                     // 安全让位（不留空洞、不重下）：
                     // 本块已写入部分作为完整区间 [range_start, cur_end) 落账，外层会把游标推进到 cur_end。
-                    // 只有解码器急需的新位置不在本块即将到达的区间内（如刚 seek 跳到别处），且本块已至少
-                    // 连续跑了 150ms 或写了 128KB（防止 0 字节疯狂重连），才提前收尾本块去响应新位置。
+                    // 只有解码器急需的新位置 cur_prio 落在本块 [range_start, range_end) 之外（如刚 seek 跳到别处），
+                    // 且本块已至少连续跑了 150ms 或写了 128KB（防止 0 字节疯狂重连），才提前收尾本块去响应新位置。
+                    // 若 cur_prio 就在本块内，本块下下去马上就能喂饱解码器，绝不让位切碎块。
                     let cur_prio = buffer_prog.priority();
                     let elapsed_ms = block_started_at.elapsed().as_millis();
                     let enough_progress = (cur_end - range_start) >= 128 * 1024 || elapsed_ms >= 150;
                     if enough_progress
                         && cur_prio > 0
-                        && (cur_prio < cur_end.saturating_sub(16 * 1024)
-                            || cur_prio > range_end.saturating_sub(32 * 1024))
+                        && (cur_prio < range_start || cur_prio >= range_end)
                         && buffer_prog
                             .readable_end_at(cur_prio)
                             .map(|en| en < cur_prio.saturating_add(32 * 1024))
