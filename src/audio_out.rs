@@ -366,6 +366,8 @@ impl PlayClock {
         self.last_smooth_mono_ns.store(monotonic_nanos(), Ordering::Relaxed);
         self.real_speaking_us.store(pts_us.max(0), Ordering::Relaxed);
         self.paused_audio_us.store(pts_us.max(0), Ordering::Relaxed);
+        // 重锚意味着位置基准已变，旧的门控冻结位置必须作废，否则 audio_position_us 会永远返回旧冻结值
+        self.gate_paused_at_speaking.store(0, Ordering::Relaxed);
     }
 
     /// 用 AAudio getTimestamp 实时测量内部真实排队延迟（已 pop 帧 - 硬件已播帧），并限速平滑更新。
@@ -451,12 +453,22 @@ impl PlayClock {
         }
     }
 
+    /// 门控冻结硬件流时的发声位置（>0 表示门控暂停中）：此时位置必须完全冻结，
+    /// 绝不能用墙钟外推或 fallback 推进，否则门控会误判「声音超前」而永远无法恢复。
+    fn gate_frozen_pos(&self) -> Option<i64> {
+        let p = self.gate_paused_at_speaking.load(Ordering::Relaxed);
+        if p > 0 { Some(p) } else { None }
+    }
+
     /// 纯音频播放位置（喇叭口实际发声位置，硬件帧驱动 + 严格单调外推，无需估算内部缓冲）
     pub fn audio_position_us(&self) -> i64 {
         let f0 = self.f0_hw_frames.load(Ordering::Relaxed);
         if self.paused.load(Ordering::Relaxed) {
             let cur = self.paused_audio_us.load(Ordering::Relaxed);
             return if cur > 0 { cur } else { self.extrap_pos_us.load(Ordering::Relaxed) };
+        }
+        if let Some(frozen) = self.gate_frozen_pos() {
+            return frozen;
         }
         if f0 < 0 {
             // 尚未有第一块 PCM 弹出进入 AAudio：保持在上次位置（首帧时刻就是 P0 起步）
@@ -465,27 +477,33 @@ impl PlayClock {
         let sr = self.sample_rate.load(Ordering::Relaxed).max(1) as i64;
         let p0 = self.p0_pts_us.load(Ordering::Relaxed);
         let now_ns = monotonic_nanos();
-        // 每次查询都用最新硬件帧计算（精确），并对返回值做严格单调与物理限速保护：
-        let last_t = self.extrap_mono_ns.load(Ordering::Relaxed);
+        // 每次查询都用最新硬件帧计算（精确），并做单调保护。
+        // 注意：绝不按「上次查询以来的经过时间」做限速或外推 —— 后台播放几分钟期间几乎没人
+        // 查询音频位置，任何基于 dt 的截断都会让回前台第一次查询落后真实硬件位置几十秒；
+        // 而「单次推进上限 = dt + 固定余量」在 5ms 门控线程里会按调用次数累加虚增。
         let last_p = self.extrap_pos_us.load(Ordering::Relaxed);
-        let dt_us = if last_t > 0 { ((now_ns - last_t) / 1000).max(0).min(100_000) } else { 0 };
 
         let hw_exact_us = match self.query_hw_now_frames(sr) {
             Some(hw_now) if hw_now >= f0 => {
-                // 硬件时间戳对应的是「已经播完」的帧数；加上尚未播完的当前回调块的一小部分外推（最多 25ms）
                 let played_frames = hw_now - f0;
                 p0 + played_frames * 1_000_000 / sr
             }
-            _ => last_p + dt_us,
+            // getTimestamp 取不到（暂停过渡态等）时保持原值，绝不用墙钟盲推
+            _ => last_p,
         };
-        // 限幅平滑：不允许比上次返回值倒退；单次推进上限 dt_us + 12ms（消除硬件时间戳离散跳变导致的微锯齿）
-        let mut out = hw_exact_us;
-        if out < last_p {
-            out = last_p;
-        } else if out > last_p + dt_us + 12_000 {
-            out = last_p + dt_us + 12_000;
+        // 直接以真实硬件帧位置为准（AAudio getTimestamp 返回的是「喇叭已播出」的帧号）。
+        // 只做严格单调保护，绝不做「单次推进上限 = 经过时间 + 固定余量」：
+        // 门控线程每 5ms 调用一次，固定余量会按调用次数累加，使音频时钟以数倍速虚增
+        // （曾导致回前台 10 秒内音频位置虚增 31.8 秒、门控误判「声音超前画面」后永久
+        //  requestPause 硬件流 → 切回前台永久无声；而切后台门控走非 video_master 分支
+        // 自动 requestStart，声音又恢复 —— 与实机现象完全一致）。
+        let out = hw_exact_us.max(last_p);
+        if out - last_p > 1_000_000 {
+            crate::mxprobe::log_public(&format!(
+                "[Audio] 音频位置跳变对齐：{}ms -> {}ms",
+                last_p / 1000, out / 1000
+            ));
         }
-        // 门控暂停 AAudio 硬件流期间：out 不应超出发声暂停点，交由门控在暂停时持续保持即可
         self.extrap_mono_ns.store(now_ns, Ordering::Relaxed);
         self.extrap_pos_us.store(out, Ordering::Relaxed);
         out.max(0)
@@ -528,7 +546,9 @@ impl PlayClock {
             self.last_cb_frames.store(0, Ordering::Relaxed);
         } else {
             self.paused.store(false, Ordering::Relaxed);
-            // 用户恢复播放：立即恢复硬件流运行（若画面尚未到位，门控线程会在几毫秒内按 speaking_pts 决定是否再次暂停等待）
+            // 用户恢复播放：门控冻结标记作废（否则 audio_position_us 会永远返回旧冻结位置）
+            self.gate_paused_at_speaking.store(0, Ordering::Relaxed);
+            // 立即恢复硬件流运行（若画面尚未到位，门控线程会在几毫秒内按 speaking_pts 决定是否再次暂停等待）
             let sp = self.stream_ptr.load(Ordering::Relaxed) as usize as *mut ffi::AAudioStream;
             if !sp.is_null() {
                 unsafe { ffi::AAudioStream_requestStart(sp) };
@@ -612,6 +632,8 @@ fn apply_safety_valve(
             unsafe { ffi::AAudioStream_requestStart(sp) };
             gate_paused.store(false, Ordering::Relaxed);
         }
+        // 清掉旧门控暂停点，避免回到前台后 query_hw_now_frames 误以为仍在门控暂停而关掉时间戳外推
+        clock.gate_paused_at_speaking.store(0, Ordering::Relaxed);
         return false;
     }
 
@@ -667,6 +689,26 @@ fn apply_safety_valve(
 
     // ---- 2. 门控（音频追视频）：声音超前画面 >90ms 时冻结硬件流（不丢任何 PCM），画面追上后恢复 ----
     let ahead_us = speaking_pts - v_target;
+    // 异常保护：音频位置超前画面超过 3 秒说明时钟锚点异常（正常门控最多超前 90ms 就会冻结硬件流），
+    // 丢 Ring 中超前的那段 PCM + flush 硬件队列 + 重锚到画面位置并恢复发声，绝不让门控永久卡在暂停状态导致无声。
+    if ahead_us > 3_000_000 {
+        let skip_us = (ahead_us - 30_000).max(0);
+        let mut r = ring.lock().unwrap_or_else(|e| e.into_inner());
+        r.skip_duration_us(skip_us, sample_rate as u64);
+        drop(r);
+        unsafe { ffi::AAudioStream_requestFlush(sp) };
+        clock.reanchor_audio_pos(v_target.max(0));
+        if gate_paused.load(Ordering::Relaxed) {
+            unsafe { ffi::AAudioStream_requestStart(sp) };
+            gate_paused.store(false, Ordering::Relaxed);
+        }
+        clock.gate_paused_at_speaking.store(0, Ordering::Relaxed);
+        crate::mxprobe::log_public(&format!(
+            "[AVGate] 音频超前画面 {}ms 异常，丢弃 Ring {}ms + flush 硬件并重锚到画面位置恢复发声",
+            ahead_us / 1000, skip_us / 1000
+        ));
+        return true;
+    }
     if !gate_paused.load(Ordering::Relaxed) {
         if ahead_us > 90_000 {
             clock.gate_paused_at_speaking.store(speaking_pts, Ordering::Relaxed);

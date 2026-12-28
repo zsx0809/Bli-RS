@@ -416,7 +416,7 @@ fn decode_loop(
                 let audio_now = clock
                     .as_ref()
                     .filter(|c| !c.is_dead() && !c.is_paused())
-                    .map(|c| c.position_us())
+                    .map(|c| c.true_audio_pos_us())
                     .unwrap_or(-1);
                 let last_pts = controls.last_pts_us.load(Ordering::Relaxed);
                 crate::mxprobe::log_public(&format!(
@@ -801,17 +801,19 @@ fn decode_loop(
                                 (pts_us.max(0), now_mono)
                             }
                         };
-                        // 按帧间隔在目标时间送显；若下载断粮导致本帧比节拍晚到 >80ms，重置节拍器锚点从当前帧重新平滑走
-                        // （下载断粮时视频停在当前帧，音频门控跟着停，声音绝不跑前面去）
-                        if pts_us - base_pts > 2_000_000 || (base_mono - now_mono) > 2_000_000_000 {
+                        // 按帧间隔在目标时间送显；只有「本帧比节拍晚到 >80ms」（下载断粮/解码卡顿）
+                        // 或 PTS 倒退时才重置节拍器锚点从当前帧重新平滑走。
+                        // 绝不能按 PTS 跨度定时重置锚点：此刻帧往往刚到、距应显时刻还有约一帧，
+                        // 用「现在」重锚会让视频每次都快进约 30ms（实测每 2s 一次 → 快 1.7%），
+                        // 画面跑得比音频快，安全阀就会不断丢 PCM 去追（实机日志每 9s 丢 140ms）。
+                        let late_ns = now_mono - (base_mono + (pts_us - base_pts).max(0) * 1000);
+                        let (cur_bp, cur_bm) = if pts_us < base_pts || late_ns > 80_000_000 {
                             v_base_pts_us = Some(pts_us.max(0));
                             v_base_mono_ns = Some(now_mono);
-                        } else if now_mono - (base_mono + (pts_us - base_pts) * 1000) > 80_000_000 {
-                            v_base_pts_us = Some(pts_us.max(0));
-                            v_base_mono_ns = Some(now_mono);
-                        }
-                        let cur_bp = v_base_pts_us.unwrap_or(pts_us);
-                        let cur_bm = v_base_mono_ns.unwrap_or(now_mono);
+                            (pts_us.max(0), now_mono)
+                        } else {
+                            (base_pts, base_mono)
+                        };
                         let due_ns = cur_bm + (pts_us - cur_bp).max(0) * 1000;
                         let mut wait_ns = due_ns - monotonic_nanos() - 3_000_000;
                         while wait_ns > 0 {
