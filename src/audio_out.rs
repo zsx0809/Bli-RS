@@ -201,6 +201,7 @@ pub struct PlayClock {
     paused_audio_us: AtomicI64,
     /// 门控线程计算的当前真实发声位置（speaking_pts，用于日志观测与精度核对）
     real_speaking_us: AtomicI64,
+    gate_paused_at_speaking: AtomicI64,
 }
 
 fn monotonic_nanos() -> i64 {
@@ -251,6 +252,7 @@ impl PlayClock {
             popped_total_frames: AtomicI64::new(0),
             paused_audio_us: AtomicI64::new(0),
             real_speaking_us: AtomicI64::new(0),
+            gate_paused_at_speaking: AtomicI64::new(0),
         })
     }
 
@@ -605,30 +607,26 @@ fn apply_safety_valve(
             return true;
         }
 
-        // ---- 门控滞回判定：什么时候暂停 AAudio 等画面，什么时候恢复 AAudio ----
-        // 「Ring 队首 PCM（下一块要进 AAudio 的）在它被播到时，画面应该走到哪？」
-        // head_pts 这块 PCM 播出前，要先把 Ring 剩余 (ring_buf_us) 和 AAudio 内部 (internal_us) 播完。
-        // 它开始发声时画面位置 ≈ v_target + (排队剩余时间)。
-        // 简化且稳定的等价判定：如果「即将新入队的 PCM 的 PTS」显著晚于「画面当前位置 + AAudio 内已排队时长」，
-        // 说明 AAudio 队列里的声音已经够播到画面当前位置了，再往里塞未来更晚的声音只会让喇叭抢跑 → 暂停 AAudio 等画面。
-        let queue_tail_pts = head_pts - ring_buf_us; // AAudio 队列尾部那块 PCM 的末尾 PTS
-        let allow_in_ahead_us = 30_000; // 允许比画面稍微提前 30ms 进队列，保证流畅
-
-        let should_pause = {
-            let tail_exceeds = queue_tail_pts > v_target + allow_in_ahead_us;
-            let has_pcm_to_play = ring_buf_us > 0 || internal_us > 15_000;
-            tail_exceeds && has_pcm_to_play
-        };
-
-        if should_pause && !gate_paused.load(Ordering::Relaxed) {
-            unsafe { ffi::AAudioStream_requestPause(sp) };
-            gate_paused.store(true, Ordering::Relaxed);
-        } else if !should_pause && gate_paused.load(Ordering::Relaxed) {
-            // 解除门控恢复播放：加滞回余量避免 5ms 级频繁抖动
-            let need_more_lead = queue_tail_pts > v_target + 80_000 && ring_buf_us > 200_000;
-            if !need_more_lead {
+        // ---- 门控滞回判定（只对「喇叭口正在发声的位置 speaking_pts」判定，绝不对队列尾部长度判定）----
+        // 画面正常播放时 v_target 与 speaking_pts 同速前进，ahead_us 稳定在几十毫秒内，永不触发 Pause（零爆音）。
+        // 只有画面因下载慢/缓冲停住导致声音超前画面 >90ms 时，才暂停硬件流等画面；
+        // 等画面重新走到 (暂停时刻的发声位置 - 20ms) 时恢复 Start，把停顿那 20ms 余量留给防毛刺滞回。
+        let ahead_us = speaking_pts - v_target;
+        if !gate_paused.load(Ordering::Relaxed) {
+            if ahead_us > 90_000 {
+                clock.gate_paused_at_speaking.store(speaking_pts, Ordering::Relaxed);
+                unsafe { ffi::AAudioStream_requestPause(sp) };
+                gate_paused.store(true, Ordering::Relaxed);
+            }
+        } else {
+            let resume_target = clock.gate_paused_at_speaking.load(Ordering::Relaxed) - 20_000;
+            if v_target >= resume_target || v_target - speaking_pts > 40_000 {
+                // 注意：门控期间 Ring 队首头位置未动（回调停了不再 pop），重新计算 speaking_pts 时
+                // internal_us 可能因硬件停流而被测为 0，这里直接用 v_target 驱动音频时钟即可保持画面-声音同步
                 unsafe { ffi::AAudioStream_requestStart(sp) };
                 gate_paused.store(false, Ordering::Relaxed);
+                // 恢复发声位置就是 v_target 附近（硬件队列里压着的就是 resume_target 之后的 PCM）
+                clock.reanchor_audio_pos_without_clear(v_target.max(0));
             }
         }
     }
@@ -916,6 +914,22 @@ impl AudioOutput {
 
     pub fn audio_clock_position_us(&self) -> i64 {
         self.clock.audio_position_us()
+    }
+
+    /// 门控解除恢复时的轻量基准重置：Ring 与硬件队列均未丢弃，只更新时钟统计锚点
+    fn reanchor_audio_pos_without_clear(&self, _approx_us: i64) {
+        // 队列里的 PCM 紧跟着恢复播放，保持 base_pts_us 不变（恢复点在 base 之后继续前进），
+        // 只重置 hw_query_mono_ns 外推时间戳避免恢复瞬间从旧插值突跳。
+        self.clock.hw_query_mono_ns.store(monotonic_nanos(), Ordering::Relaxed);
+        // 恢复后 immediate speaking_pts 约为暂停前的位置，直接对齐到它并继续累计硬件帧：
+        let anchor_pts = self.clock.gate_paused_at_speaking.load(Ordering::Relaxed);
+        if anchor_pts > 0 {
+            self.clock.base_pts_us.store(anchor_pts.max(0), Ordering::Relaxed);
+        }
+        self.clock.hw_anchor_frames.store(0, Ordering::Relaxed);
+        self.clock.hw_played_since_anchor.store(0, Ordering::Relaxed);
+        // popped_total_frames 保持累计，确保 audio_position_us 能继续推进（按新锚点重算 popped 相对量）
+        self.clock.popped_total_frames.store(0, Ordering::Relaxed);
     }
 
     pub fn buffered(&self) -> u64 {
