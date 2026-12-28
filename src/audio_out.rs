@@ -214,7 +214,20 @@ impl PlayClock {
     }
 
     pub fn set_paused(&self, p: bool) {
-        self.paused.store(p, Ordering::Relaxed);
+        let was = self.paused.swap(p, Ordering::Relaxed);
+        // 从暂停恢复播放的瞬间重新锚定硬件帧基准！
+        // 暂停期间回调仍在跑，AAudio 硬件帧计数 hw_frames 与回调实际填写的静音字节数
+        // 可能产生数秒偏差（实测首帧 pts=0ms 时 audio_pos 已虚高到 3779ms）。
+        // 重锚定后 hw - hw_base 与 silence - silence_base 同起点，音频时钟从 base_pts_us 严格起走。
+        if was && !p {
+            let hw = self.hw_frames.load(Ordering::Relaxed);
+            if hw >= 0 {
+                self.hw_base.store(hw, Ordering::Relaxed);
+            }
+            self.hw_time_ns.store(0, Ordering::Relaxed);
+            self.silence_base
+                .store(self.silence_frames.load(Ordering::Relaxed), Ordering::Relaxed);
+        }
     }
 
     pub fn is_paused(&self) -> bool {
@@ -339,17 +352,20 @@ impl AudioOutput {
             ffi::AAudioStreamBuilder_setFormat(builder, ffi::AAUDIO_FORMAT_PCM_I16 as i32);
             ffi::AAudioStreamBuilder_setChannelCount(builder, channel_count as i32);
             ffi::AAudioStreamBuilder_setSampleRate(builder, sample_rate as i32);
+            // 视频播放必须使用默认媒体模式而非 LOW_LATENCY：
+            // 低延迟模式回调周期只有 2ms（burst=96），稍有锁竞争/调度抖动就触发 DSP stall
+            // （日志实锤 IsochronousClockModel VERY LATE 64ms -> Force window jump），既爆音又让主时钟跳变。
             ffi::AAudioStreamBuilder_setPerformanceMode(
                 builder,
-                ffi::AAUDIO_PERFORMANCE_MODE_LOW_LATENCY as i32,
+                ffi::AAUDIO_PERFORMANCE_MODE_NONE as i32,
             );
             ffi::AAudioStreamBuilder_setSharingMode(builder, ffi::AAUDIO_SHARING_MODE_SHARED as i32);
             ffi::AAudioStreamBuilder_setUsage(builder, ffi::AAUDIO_USAGE_MEDIA as i32);
-            // 给足内部缓冲容量上限（4 秒），随后再把实际内部水位收紧到少量 burst，
-            // 使 underrun 及时暴露、恢复迅速，且靠自有 4s 环形缓冲抗抖
+            // AAudio 内部缓冲容量上限 1 秒，实际水位设为约 0.25~0.35 秒（抗混音器抖动），
+            // 更大的余粮（4 秒）放在我们自己的 Ring 中，由解码线程平滑补给。
             ffi::AAudioStreamBuilder_setBufferCapacityInFrames(
                 builder,
-                (sample_rate as i32) * 4,
+                sample_rate as i32,
             );
             ffi::AAudioStreamBuilder_setDataCallback(
                 builder,
@@ -366,10 +382,10 @@ impl AudioOutput {
                 return Err(format!("打开音频流失败: {open_status}"));
             }
 
-            // 把 AAudio 内部缓冲水位压到 4 个 burst（约 80ms 左右）：之前不显式设置，
-            // 内部水位可能堆积数百毫秒，一旦欠载或填静音恢复很慢
+            // 内部缓冲水位目标 12 个 burst 或至少 250ms（媒体模式更稳健，不触发 2ms 级调度抢死）
             let burst = ffi::AAudioStream_getFramesPerBurst(stream).max(1);
-            let target_buf = burst * 4;
+            let min_250ms_frames = sample_rate as i32 / 4;
+            let target_buf = (burst * 12).max(min_250ms_frames);
             ffi::AAudioStream_setBufferSizeInFrames(stream, target_buf);
             let real_buf = ffi::AAudioStream_getBufferSizeInFrames(stream);
             crate::mxprobe::log_public(&format!(
