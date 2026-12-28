@@ -172,9 +172,9 @@ impl PlayClock {
                         } else {
                             let sr = self.sample_rate.load(Ordering::Relaxed).max(1);
                             let extra_ns = ((now_ns - ts_ns).max(0)).min(80_000_000);
-                            let extra_frames = (extra_ns * sr / 1_000_000_000) as i64;
+                            let extra_frames = (extra_ns * sr as i64) / 1_000_000_000;
                             let hw_real_frames = (frame_pos + extra_frames - hw_base).max(0);
-                            let hw_us = base + (hw_real_frames * 1_000_000 / sr);
+                            let hw_us = base + (hw_real_frames * 1_000_000 / sr as i64);
                             let drift_us = mono_est_us - hw_us;
                             // 漂移超过 200ms 才做硬对齐（如欠载几秒后），小漂移完全信任平滑单调时钟
                             if drift_us.abs() > 200_000 {
@@ -282,11 +282,7 @@ unsafe extern "C" fn audio_data_cb(
         let mut frame_pos: i64 = -1;
         let mut ts_ns: i64 = 0;
         // CLOCK_MONOTONIC = 1
-        if ffi::AAudioStream_getTimestamp(stream, 1, &mut frame_pos, &mut ts_ns) == ffi::AAUDIO_OK as i32
-            && frame_pos >= 0
-        {
-            ctx.clock.refresh_hw_frames(frame_pos, ts_ns);
-        }
+        // 硬件时间戳由 position_us() 按需统一查询，回调内无需重复 getTimestamp 跨 binder 调用
     }
 
     if audio_data.is_null() || num_frames <= 0 {
@@ -298,7 +294,6 @@ unsafe extern "C" fn audio_data_cb(
 
     if ctx.clock.is_paused() {
         out.fill(0);
-        ctx.clock.note_silence(bytes as u64);
         return ffi::AAUDIO_CALLBACK_RESULT_CONTINUE as i32;
     }
 
@@ -311,7 +306,6 @@ unsafe extern "C" fn audio_data_cb(
     if got < bytes {
         out[got..].fill(0);
         ctx.underruns.fetch_add(1, Ordering::Relaxed);
-        ctx.clock.note_silence((bytes - got) as u64);
     }
     ctx.clock.note_played(got as u64);
 

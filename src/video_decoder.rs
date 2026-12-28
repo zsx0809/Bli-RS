@@ -384,7 +384,6 @@ fn decode_loop(
         let mut input_done = false;
         let mut eos_rendered = false;
         let mut seeking_flush_needed = false;
-        let timeout = Duration::from_millis(8);
 
         let mut first_pts: Option<i64> = None;
         let mut start_instant: Option<Instant> = None;
