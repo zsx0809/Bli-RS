@@ -419,11 +419,6 @@ fn decode_loop(
                 let last_pts = controls.last_pts_us.load(Ordering::Relaxed);
                 if audio_now > 0 {
                     let lag_ms = (audio_now - last_pts) / 1000;
-                    if lag_ms > 1500 {
-                        severe_lag_ticks += 1;
-                    } else {
-                        severe_lag_ticks = 0;
-                    }
 
                 }
                 crate::mxprobe::log_public(&format!(
