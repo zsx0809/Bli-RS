@@ -408,21 +408,17 @@ fn decode_loop(
 
         // 用于在 EOS 驻留 / 暂停期间响应停止与 seek 的小睡眠
         while !stop.load(Ordering::Relaxed) {
-            // ---- 0. 每秒统计心跳：输入/输出/送显/丢帧/暂存队列/AV 偏差，一眼定位吞吐瓶颈 ----
-            if stat_sec_at.elapsed() >= Duration::from_secs(2) {
+            // ---- 0. 每 10 秒统计心跳：输入/输出/送显/丢帧吞吐与音画时钟位置 ----
+            if stat_sec_at.elapsed() >= Duration::from_secs(10) {
                 let audio_now = clock
                     .as_ref()
                     .filter(|c| !c.is_dead() && !c.is_paused())
                     .map(|c| c.position_us())
                     .unwrap_or(-1);
                 let last_pts = controls.last_pts_us.load(Ordering::Relaxed);
-                if audio_now > 0 {
-                    let lag_ms = (audio_now - last_pts) / 1000;
-
-                }
                 crate::mxprobe::log_public(&format!(
-                    "[AVStat] 近2s 喂入={} 解码出={} 送显={} 丢弃={} 暂存={} in_done={} audio_pos={}ms v_pts={}ms",
-                    stat_in, stat_out, stat_render, stat_drop, stat_pending, input_done, audio_now / 1000, last_pts / 1000
+                    "[AVStat] 近10s 喂入={} 送显={} 丢弃={} audio_pos={}ms v_pts={}ms",
+                    stat_in, stat_render, stat_drop, audio_now / 1000, last_pts / 1000
                 ));
                 stat_sec_at = Instant::now();
                 stat_in = 0;
@@ -692,7 +688,7 @@ fn decode_loop(
                                 let chunk_ns = wait_ns.min(15_000_000);
                                 std::thread::sleep(Duration::from_nanos(chunk_ns as u64));
                                 if stop.load(Ordering::Relaxed) || controls.is_paused() || controls.has_pending_seek() {
-                                    // 若有 seek 在 take_seek 中被取走，需要放回：这里改用非破坏 peek
+                                    // 收到 seek / 暂停 / 停止信号立即中断睡眠，交由主循环顶部处理
                                     break;
                                 }
                                 let rem = target_ns - monotonic_nanos() - 4_000_000;
@@ -720,7 +716,7 @@ fn decode_loop(
                             if pts_us >= 0 {
                                 controls.last_pts_us.store(pts_us, Ordering::Relaxed);
                             }
-                            if avsync_tick % 60 == 0 {
+                            if avsync_tick % 300 == 0 {
                                 crate::mxprobe::log_public(&format!(
                                     "[AVSync] video_pts={}ms audio_pos={}ms diff={}ms",
                                     pts_us / 1000, cur_audio / 1000, cur_diff_us / 1000
