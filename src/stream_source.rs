@@ -36,6 +36,8 @@ pub struct SharedBuffer {
     pub priority_offset: AtomicU64,
     /// 解码器上次请求的位置（供下载线程判断跳转距离）
     last_requested_offset: AtomicU64,
+    /// 解码器 seek 代数：每次 seek 递增，令阻塞在旧位置 `wait_for_span` 的 readAt 立即让出
+    pub seek_gen: AtomicU64,
     /// 常驻读文件句柄（pread 原子定位，线程安全；文件未创建前为 None）
     reader_file: Mutex<Option<Arc<std::fs::File>>>,
 }
@@ -65,8 +67,14 @@ impl SharedBuffer {
             cv: Condvar::new(),
             priority_offset: AtomicU64::new(0),
             last_requested_offset: AtomicU64::new(0),
+            seek_gen: AtomicU64::new(0),
             reader_file: Mutex::new(f),
         })
+    }
+
+    pub fn bump_seek_gen(&self) {
+        self.seek_gen.fetch_add(1, Ordering::SeqCst);
+        self.cv.notify_all();
     }
 
     pub fn set_total(&self, total: u64) {
@@ -126,6 +134,24 @@ impl SharedBuffer {
             }
         }
         None
+    }
+
+    /// 查找严格位于 `after` 之后的下一个已下载区间的起点（用于避免下载区间撞上后面的已下载段）
+    pub fn next_covered_start(&self, after: u64) -> Option<u64> {
+        let s = match self.inner.lock() {
+            Ok(g) => g,
+            Err(e) => e.into_inner(),
+        };
+        let mut best: Option<u64> = None;
+        for &(st, en) in &s.ranges {
+            if en <= after {
+                continue;
+            }
+            let start = st.max(after);
+            best = Some(best.map_or(start, |b| b.min(start)));
+            break;
+        }
+        best
     }
 
     /// 已下好的连续前缀长度（从 0 起连续的字节数）
@@ -223,7 +249,7 @@ impl SharedBuffer {
     }
 
     /// 返回 (是否区间就绪, 是否真EOF, 是否取消或硬失败)
-    fn wait_for_span(&self, offset: u64, size: usize, stop_flag: Option<&AtomicBool>) -> (bool, bool, bool) {
+    fn wait_for_span(&self, offset: u64, size: usize, stop_flag: Option<&AtomicBool>, start_gen: u64) -> (bool, bool, bool) {
         let mut s = match self.inner.lock() {
             Ok(g) => g,
             Err(e) => e.into_inner(),
@@ -233,6 +259,10 @@ impl SharedBuffer {
         let mut last_log_at = Instant::now() - Duration::from_secs(5);
 
         loop {
+            if self.seek_gen.load(Ordering::SeqCst) != start_gen {
+                // 发生新的 seek：立即放弃旧偏移的阻塞等待，让上层去 seek 新目标
+                return (false, false, true);
+            }
             if s.stopped || stop_flag.map(|f| f.load(Ordering::Relaxed)).unwrap_or(false) {
                 return (false, false, true);
             }
@@ -331,8 +361,13 @@ unsafe extern "C" fn ds_read_at(
         ctx.buf.set_priority_offset(off);
     }
 
+    let start_gen = ctx.buf.seek_gen.load(Ordering::SeqCst);
     let (ready, true_eof, cancelled) =
-        ctx.buf.wait_for_span(off, size, ctx.stop_flag.as_deref());
+        ctx.buf.wait_for_span(off, size, ctx.stop_flag.as_deref(), start_gen);
+    // 若因新的 seek 而中断旧偏移读取，返回 -1（IO 重试语义）而非 0，避免被 extractor 当作 EOF
+    if ctx.buf.seek_gen.load(Ordering::SeqCst) != start_gen {
+        return -1;
+    }
 
     let path = match ctx.buf.inner.lock() {
         Ok(s) => s.path.clone(),

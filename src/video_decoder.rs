@@ -157,6 +157,9 @@ impl Controls {
     pub fn has_ended(&self) -> bool {
         self.ended.load(Ordering::SeqCst)
     }
+    fn has_pending_seek(&self) -> bool {
+        self.seek_target_us.lock().map(|t| t.is_some()).unwrap_or(false)
+    }
     pub fn seek_serial(&self) -> u64 {
         self.seek_serial.load(Ordering::Relaxed)
     }
@@ -381,7 +384,6 @@ fn decode_loop(
         let mut input_done = false;
         let mut eos_rendered = false;
         let mut seeking_flush_needed = false;
-        let timeout = Duration::from_millis(8);
 
         let mut first_pts: Option<i64> = None;
         let mut start_instant: Option<Instant> = None;
@@ -391,11 +393,41 @@ fn decode_loop(
         let mut avsync_tick: u32 = 0;
         let mut last_seek_serial = controls.seek_serial.load(Ordering::SeqCst);
         let mut pending_seek: Option<(i64, Instant, Instant, u32)> = None;
+        // 预读暂存区：未从文件读到完整 sample 前绝不触碰 codec 输入槽，避免塞 0 字节假帧扰乱解码器队列
+        let mut sample_buf: Vec<u8> = vec![0u8; 2 * 1024 * 1024];
+        let mut pending_sample: Option<(usize, i64)> = None;
+        let mut avsync_stat_cnt: u32 = 0;
+        let mut stat_sec_at = Instant::now();
+        let mut stat_in: u32 = 0;
+        let mut stat_out: u32 = 0;
+        let mut stat_render: u32 = 0;
+        let mut stat_drop: u32 = 0;
+        let mut stat_pending = 0usize;
         // 暂停期间执行了 seek：标记需要解码并送显一帧目标画面后继续保持暂停
         let mut paused_seek_preview_pending = false;
 
         // 用于在 EOS 驻留 / 暂停期间响应停止与 seek 的小睡眠
         while !stop.load(Ordering::Relaxed) {
+            // ---- 0. 每 10 秒统计心跳：输入/输出/送显/丢帧吞吐与音画时钟位置 ----
+            if stat_sec_at.elapsed() >= Duration::from_secs(10) {
+                let audio_now = clock
+                    .as_ref()
+                    .filter(|c| !c.is_dead() && !c.is_paused())
+                    .map(|c| c.position_us())
+                    .unwrap_or(-1);
+                let last_pts = controls.last_pts_us.load(Ordering::Relaxed);
+                crate::mxprobe::log_public(&format!(
+                    "[AVStat] 近10s 喂入={} 送显={} 丢弃={} audio_pos={}ms v_pts={}ms",
+                    stat_in, stat_render, stat_drop, audio_now / 1000, last_pts / 1000
+                ));
+                stat_sec_at = Instant::now();
+                stat_in = 0;
+                stat_out = 0;
+                stat_render = 0;
+                stat_drop = 0;
+                stat_pending = 0;
+            }
+
             // ---- 1. seek 优先于暂停处理（含未完成目标区的自动重试）----
             let mut target_seek = controls.take_seek();
             if target_seek.is_none() {
@@ -413,12 +445,14 @@ fn decode_loop(
             }
 
             if let Some(target_us) = target_seek {
+                // 通知数据源当前有 seek 发生，立即唤醒阻塞在旧偏移 readAt 的读取
+                buffer.bump_seek_gen();
+                buffer.set_priority_offset(target_us as u64);
                 // 若在暂停态预览，不标记为 ended
                 const SEEK_TO_PREVIOUS_SYNC: i32 = 0;
                 const SEEK_TO_CLOSEST_SYNC: i32 = 2;
                 let mut r = raw_extractor::AMediaExtractor_seekTo(ex, target_us, SEEK_TO_PREVIOUS_SYNC);
                 if r != 0 {
-                    // 退一步试 CLOSEST_SYNC
                     r = raw_extractor::AMediaExtractor_seekTo(ex, target_us, SEEK_TO_CLOSEST_SYNC);
                 }
                 crate::mxprobe::log_public(&format!(
@@ -463,9 +497,8 @@ fn decode_loop(
                     if controls.is_paused() {
                         paused_seek_preview_pending = true;
                     }
+                    pending_sample = None;
                 } else {
-                    // 目标字节区间还没下好时 seek 会失败：记录 pending 定期重试；
-                    // 同时继续本轮的常规输入读取，让解码器继续消费已下到的区间（不再僵死！）
                     let next = match pending_seek {
                         Some((_, first_at, _, cnt)) => Some((
                             target_us,
@@ -477,10 +510,8 @@ fn decode_loop(
                     };
                     pending_seek = next;
                     last_seek_serial = controls.seek_serial.load(Ordering::SeqCst);
-                    // 保持原来的 eos/input_done 状态不变（不重置它们以免卡在假暂停）
                 }
             }
-
 
             // ---- 2. 已播完（EOS 已送显）：原地驻留，等待 seek / stop ----
             if eos_rendered {
@@ -491,7 +522,6 @@ fn decode_loop(
             }
 
             // ---- 3. 暂停：不送新输入、不消费输出，保持当前画面静止 ----
-            // 例外：刚执行过 seek 的暂停预览，放行到送输入/取输出，送显一帧后再回到暂停分支
             if controls.is_paused() && !paused_seek_preview_pending {
                 if seeking_flush_needed {
                     codec.flush().ok();
@@ -505,189 +535,229 @@ fn decode_loop(
 
             seeking_flush_needed = false;
 
-            // ---- 4. 送输入 ----
-            if !input_done {
-                match codec.dequeue_input_buffer(timeout) {
-                    Ok(DequeuedInputBufferResult::Buffer(mut buf)) => {
-                        let cap = buf.buffer_mut().len();
-                        let n = raw_extractor::AMediaExtractor_readSampleData(
-                            ex,
-                            buf.buffer_mut().as_mut_ptr() as *mut u8,
-                            cap,
-                        );
-
-                        if n < 0 {
-                            // 关键判定：只有**文件确实已下载完成**且当前已没有样本时间时，
-                            // 才是真正的片尾 EOS！下载中断/弱网导致的 -1 绝不伪造 EOS 触发连播。
-                            let sample_time = raw_extractor::AMediaExtractor_getSampleTime(ex);
-                            if buffer.is_finished() && sample_time < 0 {
+            // ---- 4. 送输入（满载输入槽流水线）：循环把空闲输入槽全部塞满，绝不在送显间 sleep ----
+            let mut fed_this_round = 0u32;
+            while !input_done && fed_this_round < 32 {
+                if pending_sample.is_none() {
+                    let n = raw_extractor::AMediaExtractor_readSampleData(
+                        ex,
+                        sample_buf.as_mut_ptr(),
+                        sample_buf.len(),
+                    );
+                    if n >= 0 {
+                        let pts = raw_extractor::AMediaExtractor_getSampleTime(ex);
+                        pending_sample = Some((n as usize, if pts >= 0 { pts } else { 0 }));
+                        raw_extractor::AMediaExtractor_advance(ex);
+                    } else {
+                        let sample_time = raw_extractor::AMediaExtractor_getSampleTime(ex);
+                        if buffer.is_finished() && sample_time < 0 {
+                            if let Ok(DequeuedInputBufferResult::Buffer(buf)) =
+                                codec.dequeue_input_buffer(Duration::from_millis(0))
+                            {
                                 const BUFFER_FLAG_END_OF_STREAM: u32 = 4;
                                 codec
-                                    .queue_input_buffer(
-                                        buf,
-                                        0,
-                                        0,
-                                        0,
-                                        BUFFER_FLAG_END_OF_STREAM,
-                                    )
+                                    .queue_input_buffer(buf, 0, 0, 0, BUFFER_FLAG_END_OF_STREAM)
                                     .ok();
                                 input_done = true;
-                            } else {
-                                // 数据暂未就绪：归还空输入缓冲（不 queue 数据），稍后再读同一帧
-                                codec.queue_input_buffer(buf, 0, 0, 0, 0).ok();
-                                std::thread::sleep(Duration::from_millis(50));
                             }
+                            break;
                         } else {
-                            let pts = raw_extractor::AMediaExtractor_getSampleTime(ex);
-                            let pts_us = if pts >= 0 { pts as u64 } else { 0 };
-                            if codec
-                                .queue_input_buffer(buf, 0, n as usize, pts_us, 0)
-                                .is_err()
-                            {
-                                // queue 失败时该输入缓冲已随调用释放或失效，直接继续
-                            }
-                            raw_extractor::AMediaExtractor_advance(ex);
-                        }
-                    }
-                    Ok(DequeuedInputBufferResult::TryAgainLater) => {}
-                    Err(e) => {
-                        if !stop.load(Ordering::Relaxed) {
-                            return Err(format!("dequeue_input 失败: {e:?}"));
+                            // 数据未下好：跳出本内层循环去消费已解码输出，随后在主循环尾部小睡重试
+                            break;
                         }
                     }
                 }
-            }
 
-            // ---- 5. 取输出 ----
-            match codec.dequeue_output_buffer(timeout) {
-                Ok(DequeuedOutputBufferInfoResult::Buffer(buf)) => {
-                    const BUFFER_FLAG_END_OF_STREAM: u32 = 4;
-                    let eos = buf.info().flags() & BUFFER_FLAG_END_OF_STREAM != 0;
-                    let pts_us = buf.info().presentation_time_us();
-
-                    // seek 落点校正：丢弃目标 PTS 之前的帧
-                    if let Some(target) = seek_drop_until_us {
-                        if !eos && pts_us >= 0 && pts_us < target {
-                            codec.release_output_buffer(buf, false).ok();
-                            continue;
-                        }
-                        seek_drop_until_us = None;
-                    }
-
-                    if eos {
-                        codec.release_output_buffer(buf, false).ok();
-                        input_done = true;
-                        if paused_seek_preview_pending {
-                            // seek 到文件末尾且暂停：显示最后一帧后保持暂停
-                            eos_rendered = true;
-                        }
-                        controls.mark_ended();
-                        crate::mxprobe::log_public(&format!(
-                            "[Decoder] 片尾 EOS 已渲染 (pts={}ms)",
-                            pts_us / 1000
-                        ));
-                        paused_seek_preview_pending = false;
-                        continue;
-                    }
-
-                    // 暂停态 seek 预览：丢弃目标之前的帧（上面已处理），首个到达的帧立即送显并重新挂起
-                    if paused_seek_preview_pending {
-                        codec.release_output_buffer(buf, true).ok();
-                        if pts_us >= 0 {
-                            controls.last_pts_us.store(pts_us, Ordering::Relaxed);
-                        }
-                        paused_seek_preview_pending = false;
-                        // 送完预览帧后，立即把已经灌进 codec 的后续缓冲清掉，保持画面停在预览帧
-                        //（因为输入只灌了少量帧，codec.flush() 会让解码器复位并需要重 seek 同一位置；
-                        // 这里不 flush，而是保持 input_done=false 让暂停分支自然冻结剩余输出）
-                        continue;
-                    }
-
-
-
-                    // 首帧绝对保护：立即送显，破除封面遮挡
-                    if !first_frame_sent {
-                        first_frame_sent = true;
-                        codec.release_output_buffer(buf, true).ok();
-                        if pts_us >= 0 {
-                            controls.last_pts_us.store(pts_us, Ordering::Relaxed);
-                        }
-                        if let Some(cb) = on_first_frame.take() {
-                            cb();
-                        }
-                        crate::mxprobe::log_public(&format!(
-                            "[Decoder] 首帧送显成功, pts={}ms",
-                            pts_us / 1000
-                        ));
-                        continue;
-                    }
-
-                    if pts_us >= 0 {
-                        let dur_us = controls.duration_us.load(Ordering::Relaxed);
-                        let audio_pos_opt = clock
-                            .as_ref()
-                            .filter(|c| !c.is_dead() && !c.is_paused())
-                            .map(|c| c.position_us())
-                            .filter(|&p| p > 0 && (dur_us <= 0 || p <= dur_us + 2_000_000));
-
-                        if let Some(audio_pos) = audio_pos_opt {
-                            let diff_us = pts_us - audio_pos;
-                            avsync_tick += 1;
-                            if avsync_tick % 60 == 0 {
-                                crate::mxprobe::log_public(&format!(
-                                    "[AVSync] video_pts={}ms audio_pos={}ms diff={}ms",
-                                    pts_us / 1000,
-                                    audio_pos / 1000,
-                                    diff_us / 1000
-                                ));
+                let mut queued_one = false;
+                if let Some((len, pts_us)) = pending_sample {
+                    if sample_buf.len() >= len {
+                        match codec.dequeue_input_buffer(Duration::from_millis(0)) {
+                            Ok(DequeuedInputBufferResult::Buffer(mut buf)) => {
+                                let dst = buf.buffer_mut();
+                                let n = len.min(dst.len());
+                                std::slice::from_raw_parts_mut(dst.as_mut_ptr() as *mut u8, n)
+                                    .copy_from_slice(&sample_buf[..n]);
+                                if codec
+                                    .queue_input_buffer(buf, 0, n, pts_us.max(0) as u64, 0)
+                                    .is_ok()
+                                {
+                                    pending_sample = None;
+                                    fed_this_round += 1;
+                                    stat_in += 1;
+                                    queued_one = true;
+                                } else {
+                                    break;
+                                }
                             }
+                            Ok(DequeuedInputBufferResult::TryAgainLater) => break, // 输入槽满，去取输出
+                            Err(e) => {
+                                if !stop.load(Ordering::Relaxed) {
+                                    return Err(format!("dequeue_input 失败: {e:?}"));
+                                }
+                                break;
+                            }
+                        }
+                    }
+                }
+                if !queued_one {
+                    break;
+                }
+            }
+            stat_pending = pending_sample.is_some() as usize;
 
-                            if diff_us > 10_000 {
-                                let wait = diff_us.min(80_000) as u64;
-                                std::thread::sleep(Duration::from_micros(wait));
-                            } else if diff_us < -120_000 {
-                                // 视频落后超过 120ms：丢帧追平（不更新 last_pts_us 以免进度条乱跳）
+            // ---- 5. 取输出并交给 SurfaceFlinger 按时间戳上屏（释放解码线程立即继续喂输入）----
+            let audio_pos_opt = clock
+                .as_ref()
+                .filter(|c| !c.is_dead() && !c.is_paused())
+                .map(|c| c.position_us())
+                .filter(|&p| {
+                    let dur_us = controls.duration_us.load(Ordering::Relaxed);
+                    p > 0 && (dur_us <= 0 || p <= dur_us + 2_000_000)
+                });
+            let audio_anchor = audio_pos_opt;
+            let mono_at_loop = monotonic_nanos();
+
+            for _ in 0..32 {
+                match codec.dequeue_output_buffer(Duration::from_micros(if fed_this_round == 0 { 2000 } else { 0 })) {
+                    Ok(DequeuedOutputBufferInfoResult::Buffer(buf)) => {
+                        stat_out += 1;
+                        const BUFFER_FLAG_END_OF_STREAM: u32 = 4;
+                        let eos = buf.info().flags() & BUFFER_FLAG_END_OF_STREAM != 0;
+                        let pts_us = buf.info().presentation_time_us();
+
+                        if let Some(target) = seek_drop_until_us {
+                            if !eos && pts_us >= 0 && pts_us < target {
                                 codec.release_output_buffer(buf, false).ok();
+                                stat_drop += 1;
                                 continue;
                             }
+                            seek_drop_until_us = None;
+                        }
+
+                        if eos {
+                            codec.release_output_buffer(buf, false).ok();
+                            input_done = true;
+                            if paused_seek_preview_pending {
+                                eos_rendered = true;
+                            }
+                            controls.mark_ended();
+                            crate::mxprobe::log_public(&format!(
+                                "[Decoder] 片尾 EOS 已渲染 (pts={}ms)",
+                                pts_us / 1000
+                            ));
+                            paused_seek_preview_pending = false;
+                            break;
+                        }
+
+                        // 暂停态 seek 预览：立即送显一帧
+                        if paused_seek_preview_pending {
+                            codec.release_output_buffer(buf, true).ok();
+                            if pts_us >= 0 {
+                                controls.last_pts_us.store(pts_us, Ordering::Relaxed);
+                            }
+                            paused_seek_preview_pending = false;
+                            break;
+                        }
+
+                        // 首帧绝对保护：立即送显破除封面
+                        if !first_frame_sent {
+                            first_frame_sent = true;
+                            codec.release_output_buffer(buf, true).ok();
+                            if pts_us >= 0 {
+                                controls.last_pts_us.store(pts_us, Ordering::Relaxed);
+                            }
+                            if let Some(cb) = on_first_frame.take() {
+                                cb();
+                            }
+                            crate::mxprobe::log_public(&format!(
+                                "[Decoder] 首帧送显成功, pts={}ms",
+                                pts_us / 1000
+                            ));
+                            continue;
+                        }
+
+                        if let Some(audio_base) = audio_anchor {
+                            // 精睡到音频时钟追上本帧 PTS 前 4ms（单次最多睡 45ms，避免长 GOp 帧阻塞 seek 响应）；
+                            // 未睡完的部分由外层下一轮继续接管同一帧？不：直接睡满（上限 120ms，绝大多数帧间隔仅 33ms），
+                            // 确保严格按音频节奏逐帧出，绝不 2.5x 快进。
+                                let target_ns = mono_at_loop + (pts_us - audio_base).max(0) * 1000;
+                            let now_ns = monotonic_nanos();
+                            let mut wait_ns = target_ns - now_ns - 4_000_000;
+                            while wait_ns > 0 {
+                                // 分段睡眠，每段检查是否收到 seek 或暂停，保证交互灵敏
+                                let chunk_ns = wait_ns.min(15_000_000);
+                                std::thread::sleep(Duration::from_nanos(chunk_ns as u64));
+                                if stop.load(Ordering::Relaxed) || controls.is_paused() || controls.has_pending_seek() {
+                                    // 收到 seek / 暂停 / 停止信号立即中断睡眠，交由主循环顶部处理
+                                    break;
+                                }
+                                let rem = target_ns - monotonic_nanos() - 4_000_000;
+                                if rem <= 0 { break; }
+                                wait_ns = rem;
+                            }
+
+                            let cur_audio = clock
+                                .as_ref()
+                                .map(|c| c.position_us())
+                                .unwrap_or(audio_base);
+                            let cur_diff_us = pts_us - cur_audio;
+
+                            // 落后音频 >120ms 才丢帧追赶（非每帧连丢：连续丢满 6 帧强制送 1 帧防止定格）
+                            if cur_diff_us < -120_000 && avsync_stat_cnt < 6 {
+                                codec.release_output_buffer(buf, false).ok();
+                                stat_drop += 1;
+                                avsync_stat_cnt += 1;
+                                continue;
+                            }
+                            avsync_stat_cnt = 0;
+                            codec.release_output_buffer(buf, true).ok();
+                            stat_render += 1;
+                            avsync_tick += 1;
+                            if pts_us >= 0 {
+                                controls.last_pts_us.store(pts_us, Ordering::Relaxed);
+                            }
+                            if avsync_tick % 300 == 0 {
+                                crate::mxprobe::log_public(&format!(
+                                    "[AVSync] video_pts={}ms audio_pos={}ms diff={}ms",
+                                    pts_us / 1000, cur_audio / 1000, cur_diff_us / 1000
+                                ));
+                            }
+                            // 送出这帧后本轮先回到循环顶部继续喂输入，保持流水线满载
+                            break;
                         } else {
-                            // 无音频时钟 / 音频暂停中：用内部单调时钟按 PTS 走，保证 1.0x 速度
                             if first_pts.is_none() {
                                 first_pts = Some(pts_us);
                                 start_instant = Some(Instant::now());
                             } else if let (Some(base_pts), Some(start_t)) = (first_pts, start_instant) {
                                 let target_elapsed_us = pts_us - base_pts;
                                 let actual_elapsed_us = start_t.elapsed().as_micros() as i64;
-                                let diff_us = target_elapsed_us - actual_elapsed_us;
-                                if diff_us > 0 {
-                                    if diff_us <= 80_000 {
-                                        std::thread::sleep(Duration::from_micros(diff_us as u64));
-                                    } else {
-                                        first_pts = Some(pts_us);
-                                        start_instant = Some(Instant::now());
-                                    }
-                                } else if diff_us < -150_000 {
-                                    // 内部时钟落后太多不盲目丢帧（避免无声视频看起来跳帧）
-                                    first_pts = Some(pts_us);
-                                    start_instant = Some(Instant::now());
+                                if target_elapsed_us - actual_elapsed_us > 5_000 {
+                                    std::thread::sleep(Duration::from_micros(((target_elapsed_us - actual_elapsed_us - 3_000) as u64).min(80_000)));
                                 }
                             }
+                            codec.release_output_buffer(buf, true).ok();
+                            stat_render += 1;
+                            if pts_us >= 0 {
+                                controls.last_pts_us.store(pts_us, Ordering::Relaxed);
+                            }
+                            break;
                         }
                     }
+                    Ok(DequeuedOutputBufferInfoResult::OutputFormatChanged) => {}
+                    Ok(DequeuedOutputBufferInfoResult::OutputBuffersChanged) => {}
+                    Ok(DequeuedOutputBufferInfoResult::TryAgainLater) => break,
+                    Err(e) => {
+                        if !stop.load(Ordering::Relaxed) {
+                            return Err(format!("dequeue_output 失败: {e:?}"));
+                        }
+                        break;
+                    }
+                }
+            }
 
-                    codec.release_output_buffer(buf, true).ok();
-                    if pts_us >= 0 {
-                        controls.last_pts_us.store(pts_us, Ordering::Relaxed);
-                    }
-                }
-                Ok(DequeuedOutputBufferInfoResult::OutputFormatChanged) => {}
-                Ok(DequeuedOutputBufferInfoResult::OutputBuffersChanged) => {}
-                Ok(DequeuedOutputBufferInfoResult::TryAgainLater) => {}
-                Err(e) => {
-                    if !stop.load(Ordering::Relaxed) {
-                        return Err(format!("dequeue_output 失败: {e:?}"));
-                    }
-                }
+            // 本轮既没喂进输入也没解出输出（说明在等下载数据或解码中），小睡 4ms 让出 CPU 并响应 seek
+            if fed_this_round == 0 && stat_pending > 0 {
+                std::thread::sleep(Duration::from_millis(4));
             }
         }
 
@@ -699,3 +769,12 @@ fn decode_loop(
     Ok(())
 }
 
+#[inline]
+fn monotonic_nanos() -> i64 {
+    #[repr(C)]
+    struct Timespec { tv_sec: i64, tv_nsec: i64 }
+    extern "C" { fn clock_gettime(clk_id: i32, tp: *mut Timespec) -> i32; }
+    let mut ts = Timespec { tv_sec: 0, tv_nsec: 0 };
+    unsafe { clock_gettime(1, &mut ts) };
+    ts.tv_sec.saturating_mul(1_000_000_000).saturating_add(ts.tv_nsec)
+}

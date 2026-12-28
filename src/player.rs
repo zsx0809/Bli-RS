@@ -1775,11 +1775,28 @@ fn spawn_stream_download(
         // 顺手清理同 bvid 其它会话留下的完整/半截文件（此时硬链接已建立，inode 引用计数 >1 不丢数据）
         cleanup_stale_session_files(&bvid_for_link, kind_char, &path_dl);
 
-        const CHUNK_SIZE: u64 = 2 * 1024 * 1024; // 2 MB 标准分块
-        let mut next_seq_pos: u64 = 0; // 上次顺序预读推进到的位置
-        let mut tx_opt = Some(tx_ready);
+        const CHUNK_SIZE: u64 = 2 * 1024 * 1024; // 2 MB 标准分块（无 25s 总超时，可完整下完）
+        let mut next_seq_pos: u64 = 0; // 顺序预读游标：只按真实写入字节推进，绝不跳过重下
+        let tx_opt = std::sync::Arc::new(std::sync::Mutex::new(Some(tx_ready)));
         let mut consecutive_failures: u32 = 0;
-        let mut total_ready_sent = false;
+        let total_ready_sent = std::sync::Arc::new(AtomicBool::new(false));
+
+        // 辅助闭包：文件头连续前缀达到阈值即刻发首段就绪信号（在下载流式回调里也会调用，秒级响应）
+        let signal_ready_if_reached = |buf: &crate::stream_source::SharedBuffer| {
+            let prefix = buf.contiguous_prefix();
+            if prefix >= first_chunk_threshold
+                || prefix >= 32 * 1024
+                || total_len.map(|t| prefix >= t).unwrap_or(false)
+            {
+                if !total_ready_sent.swap(true, AtomOrd::Relaxed) {
+                    if let Ok(mut g) = tx_opt.lock() {
+                        if let Some(tx) = g.take() {
+                            let _ = tx.send(());
+                        }
+                    }
+                }
+            }
+        };
 
         loop {
             if cancel_dl.load(AtomOrd::Relaxed)
@@ -1796,8 +1813,10 @@ fn spawn_stream_download(
             if let Some(total) = total_opt {
                 if buffer_dl.readable_end_at(total.saturating_sub(1)).is_some() {
                     buffer_dl.finish(total);
-                    if let Some(tx) = tx_opt.take() {
-                        let _ = tx.send(());
+                    if let Ok(mut g) = tx_opt.lock() {
+                        if let Some(tx) = g.take() {
+                            let _ = tx.send(());
+                        }
                     }
                     crate::mxprobe::log_public(&format!(
                         "[{label}] 全片下载完成 {:.1} MB",
@@ -1808,56 +1827,70 @@ fn spawn_stream_download(
             }
 
             // ==========================================================
-            // 下载位置决策（唯一权威来源 = 解码器 readAt 上报的真实字节偏移）：
-            //   1. 如果 priority_offset 所在的当前块还没下完 -> 立刻下 priority_offset 这块！
-            //      （用 1MB 向下对齐起点，往后拉 4MB，确保任意 readAt 请求都在前几个包里立即拿到）
-            //   2. 否则 -> 从 priority_offset（或尚未初始化时的 0）往后找最近的一个未下载空洞区间去预读。
-            //   绝不用估算值瞎猜偏移，始终以解码器真正读取的字节位置为中心！
+            // 下载位置决策：
+            //   1. 优先缺口：解码器 readAt 正在等待的 priority_offset 若未覆盖，严格从 prio 字节起拉
+            //      （旧实现向下对齐 1MB 再拉 8MB，每次都在重下已缓存的头部，新缺口迟迟不到）；
+            //   2. 顺序预读：游标若落后当前播放点超过 32MB（发生跳变/seek），对齐到播放点附近，
+            //      然后顺延已覆盖区间找到第一个空洞起点，精准补洞不留空洞。
             // ==========================================================
             let prio = buffer_dl.priority();
             let need_prio_now = prio > 0
                 && buffer_dl
                     .readable_end_at(prio)
-                    .map(|en| en < prio.saturating_add(16 * 1024))
+                    .map(|en| en < prio.saturating_add(32 * 1024))
                     .unwrap_or(true);
 
-            let (range_start, range_end): (u64, u64) = if need_prio_now {
-                // 对齐到 1MB 边界，向前留一点点余量向后拉 4MB
-                let st = prio / (1024 * 1024) * (1024 * 1024);
-                let en = total_opt.map(|t| (st + 4 * CHUNK_SIZE).min(t)).unwrap_or(st + 4 * CHUNK_SIZE);
-                (st, en.max(st + 65536).min(total_opt.unwrap_or(u64::MAX)).max(st))
-            } else {
-                // 从顺序预读游标往后找未覆盖区间；若游标处已覆盖则顺延，优先补离当前播放位置最近的洞
-                let base = if prio > 0 { prio } else { next_seq_pos };
-                let mut cur = base;
-                if let Some(t) = total_opt {
-                    if cur >= t {
-                        // 已到文件末尾（最后 16KB 尾部在 readAt 已覆盖） -> 返回前缀补洞
-                        cur = 0;
-                        while let Some(en) = buffer_dl.readable_end_at(cur) {
-                            cur = en;
-                            if cur >= t { break; }
-                        }
-                    }
-                } else {
-                    while let Some(en) = buffer_dl.readable_end_at(cur) {
-                        cur = en;
+            // 辅助：从 from 往后顺延所有已覆盖区间，返回第一个空洞起点
+            let next_hole_from = |mut cur: u64| -> u64 {
+                while let Some(en) = buffer_dl.readable_end_at(cur) {
+                    cur = en;
+                    if total_opt.map(|t| cur >= t).unwrap_or(false) {
+                        break;
                     }
                 }
-                // 向下对齐 256KB，避免小碎块
-                let st = if buffer_dl.readable_end_at(cur).is_some() { cur } else { cur };
-                let en = total_opt.map(|t| (st + CHUNK_SIZE).min(t)).unwrap_or(st + CHUNK_SIZE);
-                (st, en.max(st))
+                cur
             };
+
+            let range_start: u64 = if need_prio_now {
+                let mut st = prio;
+                if let Some(en) = buffer_dl.readable_end_at(st) {
+                    st = en;
+                }
+                st
+            } else {
+                if prio > next_seq_pos.saturating_add(32 * 1024 * 1024) {
+                    next_seq_pos = prio;
+                }
+                let mut hole = next_hole_from(next_seq_pos);
+                if total_opt.map(|t| hole >= t).unwrap_or(false) {
+                    // 已到文件末尾仍未全覆盖（尾部小洞）：回头从 0 找未覆盖洞
+                    hole = next_hole_from(0);
+                }
+                hole
+            };
+
+            let mut range_end = total_opt
+                .map(|t| (range_start + CHUNK_SIZE).min(t))
+                .unwrap_or(range_start + CHUNK_SIZE);
+            // 若目标区间内前方已有已下载段，截断到该已下载段起点之前，避免重复下载已缓存字节
+            if let Some(next_covered) = buffer_dl.next_covered_start(range_start + 1) {
+                if next_covered < range_end {
+                    range_end = next_covered;
+                }
+            }
 
             if range_end <= range_start {
                 // 没有可下的区间（都已覆盖），稍等再查
-                std::thread::sleep(std::time::Duration::from_millis(100));
+                std::thread::sleep(std::time::Duration::from_millis(80));
                 continue;
             }
 
-            next_seq_pos = range_end;
             let buffer_prog = buffer_dl.clone();
+            let tx_cb = tx_opt.clone();
+            let sent_cb = total_ready_sent.clone();
+            let yielded_flag = std::sync::Arc::new(AtomicBool::new(false));
+            let yielded_cb = yielded_flag.clone();
+            let block_started_at = std::time::Instant::now();
             let res = crate::block_on(client.download_stream_chunk(
                 &urls_dl,
                 &path_dl,
@@ -1866,8 +1899,56 @@ fn spawn_stream_download(
                 &cancel_dl,
                 &|st: u64, cur_end: u64| {
                     buffer_prog.mark_range_written(st, cur_end);
+                    // 首段连续前缀一达标立即放行起播，绝不傻等整个分块下完
+                    let prefix = buffer_prog.contiguous_prefix();
+                    if !sent_cb.load(AtomOrd::Relaxed)
+                        && (prefix >= first_chunk_threshold
+                            || prefix >= 32 * 1024
+                            || total_len.map(|t| prefix >= t).unwrap_or(false))
+                    {
+                        if !sent_cb.swap(true, AtomOrd::Relaxed) {
+                            if let Ok(mut g) = tx_cb.lock() {
+                                if let Some(tx) = g.take() {
+                                    let _ = tx.send(());
+                                }
+                            }
+                        }
+                    }
+                    if cancel_dl.load(AtomOrd::Relaxed)
+                        || PLAY_SESSION.load(AtomOrd::Relaxed) != session
+                    {
+                        return false;
+                    }
+                    // 安全让位（不留空洞、不重下）：
+                    // 本块已写入部分作为完整区间 [range_start, cur_end) 落账，外层会把游标推进到 cur_end。
+                    // 只有解码器急需的新位置 cur_prio 落在本块 [range_start, range_end) 之外（如刚 seek 跳到别处），
+                    // 且本块已至少连续跑了 150ms 或写了 128KB（防止 0 字节疯狂重连），才提前收尾本块去响应新位置。
+                    // 若 cur_prio 就在本块内，本块下下去马上就能喂饱解码器，绝不让位切碎块。
+                    let cur_prio = buffer_prog.priority();
+                    let elapsed_ms = block_started_at.elapsed().as_millis();
+                    let enough_progress = (cur_end - range_start) >= 128 * 1024 || elapsed_ms >= 150;
+                    if enough_progress
+                        && cur_prio > 0
+                        && (cur_prio < range_start || cur_prio >= range_end)
+                        && buffer_prog
+                            .readable_end_at(cur_prio)
+                            .map(|en| en < cur_prio.saturating_add(32 * 1024))
+                            .unwrap_or(true)
+                    {
+                        yielded_cb.store(true, AtomOrd::Relaxed);
+                        return false;
+                    }
+                    true
                 },
             ));
+            let was_yielded = yielded_flag.load(AtomOrd::Relaxed);
+            // 游标始终对齐真实落盘末端（不管完整下完还是安全让位，都不会跳字节、不会重复下）
+            let written_end = if res.as_ref().map(|w| *w > 0).unwrap_or(false) {
+                range_start + res.as_ref().copied().unwrap_or(0)
+            } else {
+                range_end.min(range_start)
+            };
+            next_seq_pos = written_end;
 
             match res {
                 Ok(w) => {
@@ -1875,24 +1956,15 @@ fn spawn_stream_download(
                     if w > 0 {
                         buffer_dl.mark_range_written(range_start, range_start + w);
                     }
-                    // 首段就绪信号：只要文件头连续前缀达到阈值就发一次
-                    let prefix = buffer_dl.contiguous_prefix();
-                    if !total_ready_sent
-                        && (prefix >= first_chunk_threshold
-                            || prefix >= 32 * 1024
-                            || total_len.map(|t| prefix >= t).unwrap_or(false))
-                    {
-                        total_ready_sent = true;
-                        if let Some(tx) = tx_opt.take() {
-                            let _ = tx.send(());
-                        }
-                    }
+                    signal_ready_if_reached(&buffer_dl);
 
-                    if total_len.is_none() && w < (range_end - range_start) {
+                    if total_len.is_none() && !was_yielded && w < (range_end - range_start) {
                         let final_size = std::fs::metadata(&path_dl).map(|m| m.len()).unwrap_or(range_start + w);
                         buffer_dl.finish(final_size);
-                        if let Some(tx) = tx_opt.take() {
-                            let _ = tx.send(());
+                        if let Ok(mut g) = tx_opt.lock() {
+                            if let Some(tx) = g.take() {
+                                let _ = tx.send(());
+                            }
                         }
                         crate::mxprobe::log_public(&format!(
                             "[{label}] 未知长度流下载结束 {:.1} MB",
@@ -1921,7 +1993,9 @@ fn spawn_stream_download(
                     if consecutive_failures >= 30 {
                         crate::mxprobe::log_public(&format!("[{label}] 连续失败 30 次，放弃下载"));
                         buffer_dl.fail();
-                        drop(tx_opt.take());
+                        if let Ok(mut g) = tx_opt.lock() {
+                            drop(g.take());
+                        }
                         return;
                     }
                     let backoff_ms = (200 * consecutive_failures.min(10) as u64).min(1500);
