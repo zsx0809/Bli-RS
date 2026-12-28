@@ -391,6 +391,12 @@ fn decode_loop(
         let mut avsync_tick: u32 = 0;
         let mut last_seek_serial = controls.seek_serial.load(Ordering::SeqCst);
         let mut pending_seek: Option<(i64, Instant, Instant, u32)> = None;
+        // 预读暂存区：未从文件读到完整 sample 前绝不触碰 codec 输入槽，避免塞 0 字节假帧扰乱解码器队列
+        let mut sample_buf: Vec<u8> = vec![0u8; 2 * 1024 * 1024];
+        let mut pending_sample: Option<(usize, i64)> = None;
+        let mut last_frame_pts: Option<i64> = None;
+        let mut frame_dur_us: i64 = 33_333;
+        let mut avsync_stat_cnt: u32 = 0;
         // 暂停期间执行了 seek：标记需要解码并送显一帧目标画面后继续保持暂停
         let mut paused_seek_preview_pending = false;
 
@@ -463,6 +469,9 @@ fn decode_loop(
                     if controls.is_paused() {
                         paused_seek_preview_pending = true;
                     }
+                    pending_sample = None;
+                    last_frame_pts = None;
+                    avsync_stat_cnt = 0;
                 } else {
                     // 目标字节区间还没下好时 seek 会失败：记录 pending 定期重试；
                     // 同时继续本轮的常规输入读取，让解码器继续消费已下到的区间（不再僵死！）
@@ -507,52 +516,59 @@ fn decode_loop(
 
             // ---- 4. 送输入 ----
             if !input_done {
-                match codec.dequeue_input_buffer(timeout) {
-                    Ok(DequeuedInputBufferResult::Buffer(mut buf)) => {
-                        let cap = buf.buffer_mut().len();
-                        let n = raw_extractor::AMediaExtractor_readSampleData(
-                            ex,
-                            buf.buffer_mut().as_mut_ptr() as *mut u8,
-                            cap,
-                        );
-
-                        if n < 0 {
-                            // 关键判定：只有**文件确实已下载完成**且当前已没有样本时间时，
-                            // 才是真正的片尾 EOS！下载中断/弱网导致的 -1 绝不伪造 EOS 触发连播。
-                            let sample_time = raw_extractor::AMediaExtractor_getSampleTime(ex);
-                            if buffer.is_finished() && sample_time < 0 {
+                if pending_sample.is_none() {
+                    let n = raw_extractor::AMediaExtractor_readSampleData(
+                        ex,
+                        sample_buf.as_mut_ptr(),
+                        sample_buf.len(),
+                    );
+                    if n >= 0 {
+                        let pts = raw_extractor::AMediaExtractor_getSampleTime(ex);
+                        pending_sample = Some((n as usize, if pts >= 0 { pts } else { 0 }));
+                        raw_extractor::AMediaExtractor_advance(ex);
+                    } else {
+                        // 关键判定：只有**文件确实已下载完成**且当前已没有样本时间时，
+                        // 才是真正的片尾 EOS！下载中断/弱网导致的 -1 绝不伪造 EOS 触发连播。
+                        let sample_time = raw_extractor::AMediaExtractor_getSampleTime(ex);
+                        if buffer.is_finished() && sample_time < 0 {
+                            if let Ok(DequeuedInputBufferResult::Buffer(buf)) =
+                                codec.dequeue_input_buffer(Duration::from_millis(20))
+                            {
                                 const BUFFER_FLAG_END_OF_STREAM: u32 = 4;
                                 codec
-                                    .queue_input_buffer(
-                                        buf,
-                                        0,
-                                        0,
-                                        0,
-                                        BUFFER_FLAG_END_OF_STREAM,
-                                    )
+                                    .queue_input_buffer(buf, 0, 0, 0, BUFFER_FLAG_END_OF_STREAM)
                                     .ok();
                                 input_done = true;
-                            } else {
-                                // 数据暂未就绪：归还空输入缓冲（不 queue 数据），稍后再读同一帧
-                                codec.queue_input_buffer(buf, 0, 0, 0, 0).ok();
-                                std::thread::sleep(Duration::from_millis(50));
                             }
                         } else {
-                            let pts = raw_extractor::AMediaExtractor_getSampleTime(ex);
-                            let pts_us = if pts >= 0 { pts as u64 } else { 0 };
-                            if codec
-                                .queue_input_buffer(buf, 0, n as usize, pts_us, 0)
-                                .is_err()
-                            {
-                                // queue 失败时该输入缓冲已随调用释放或失效，直接继续
-                            }
-                            raw_extractor::AMediaExtractor_advance(ex);
+                            // 数据暂未就绪：完全不触碰 MediaCodec 输入槽，稍候再读同一帧
+                            std::thread::sleep(Duration::from_millis(20));
                         }
                     }
-                    Ok(DequeuedInputBufferResult::TryAgainLater) => {}
-                    Err(e) => {
-                        if !stop.load(Ordering::Relaxed) {
-                            return Err(format!("dequeue_input 失败: {e:?}"));
+                }
+                if !input_done {
+                    if let Some((len, pts_us)) = pending_sample {
+                        if sample_buf.len() >= len {
+                            match codec.dequeue_input_buffer(Duration::from_millis(2)) {
+                                Ok(DequeuedInputBufferResult::Buffer(mut buf)) => {
+                                    let dst = buf.buffer_mut();
+                                    let n = len.min(dst.len());
+                                    dst[..n]
+                                        .copy_from_slice(&sample_buf[..n]);
+                                    if codec
+                                        .queue_input_buffer(buf, 0, n, pts_us.max(0) as u64, 0)
+                                        .is_ok()
+                                    {
+                                        pending_sample = None;
+                                    }
+                                }
+                                Ok(DequeuedInputBufferResult::TryAgainLater) => {}
+                                Err(e) => {
+                                    if !stop.load(Ordering::Relaxed) {
+                                        return Err(format!("dequeue_input 失败: {e:?}"));
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -623,6 +639,16 @@ fn decode_loop(
                     }
 
                     if pts_us >= 0 {
+        // 用 PTS 差估算真实帧间隔（取中位稳定的 10%~90% 样本），兼容 24/25/30/60fps
+                        if let Some(prev_pts) = last_frame_pts {
+                            let delta = pts_us - prev_pts;
+                            if (5_000..=100_000).contains(&delta) {
+                                // 平滑逼近最新帧间隔，抗 B 帧乱序输出（乱序时 PTS 为解码顺序递增）
+                                frame_dur_us = (frame_dur_us * 7 + delta) / 8;
+                            }
+                        }
+                        last_frame_pts = Some(pts_us);
+
                         let dur_us = controls.duration_us.load(Ordering::Relaxed);
                         let audio_pos_opt = clock
                             .as_ref()
@@ -631,24 +657,44 @@ fn decode_loop(
                             .filter(|&p| p > 0 && (dur_us <= 0 || p <= dur_us + 2_000_000));
 
                         if let Some(audio_pos) = audio_pos_opt {
-                            let diff_us = pts_us - audio_pos;
                             avsync_tick += 1;
-                            if avsync_tick % 60 == 0 {
-                                crate::mxprobe::log_public(&format!(
-                                    "[AVSync] video_pts={}ms audio_pos={}ms diff={}ms",
-                                    pts_us / 1000,
-                                    audio_pos / 1000,
-                                    diff_us / 1000
-                                ));
+                            let diff_us = pts_us - audio_pos;
+                            // 音频主时钟以 1.0x 前进：睡到「音频走到本帧 PTS 前 3ms」再送显，
+                            // 3ms 补偿覆盖 releaseOutputBuffer -> 下一次 VSync 的上屏延迟。
+                            // 去掉旧逻辑 (0, 10ms] 无 sleep 死区，画面按真实 PTS 节奏逐帧出。
+                            let sleep_us = if diff_us > 4_000 {
+                                (diff_us - 3_000).min(250_000)
+                            } else {
+                                0
+                            };
+                            if sleep_us > 0 {
+                                std::thread::sleep(Duration::from_micros(sleep_us as u64));
                             }
 
-                            if diff_us > 10_000 {
-                                let wait = diff_us.min(80_000) as u64;
-                                std::thread::sleep(Duration::from_micros(wait));
-                            } else if diff_us < -120_000 {
-                                // 视频落后超过 120ms：丢帧追平（不更新 last_pts_us 以免进度条乱跳）
+                            // 丢帧策略：落后超过 80ms（约 2~3 帧）才触发追赶，且严格「隔 1 帧丢 1 帧」节流，
+                            // 永不出现旧逻辑那种连续丢光几十帧造成的定格-猛跳。
+                            let diff_after_sleep = pts_us
+                                - clock
+                                    .as_ref()
+                                    .map(|c| c.position_us())
+                                    .unwrap_or(audio_pos);
+                            let throttle_ok = avsync_stat_cnt % 2 == 0;
+                            if diff_after_sleep < -80_000 && throttle_ok {
+                                avsync_stat_cnt = avsync_stat_cnt.wrapping_add(1);
                                 codec.release_output_buffer(buf, false).ok();
                                 continue;
+                            }
+                            avsync_stat_cnt = 0;
+
+                            if avsync_tick % 60 == 0 {
+                                crate::mxprobe::log_public(&format!(
+                                    "[AVSync] video_pts={}ms audio_pos={}ms diff={}ms frame_dur={}ms sleep={}us",
+                                    pts_us / 1000,
+                                    audio_pos / 1000,
+                                    diff_after_sleep / 1000,
+                                    frame_dur_us / 1000,
+                                    sleep_us
+                                ));
                             }
                         } else {
                             // 无音频时钟 / 音频暂停中：用内部单调时钟按 PTS 走，保证 1.0x 速度
@@ -698,4 +744,3 @@ fn decode_loop(
 
     Ok(())
 }
-

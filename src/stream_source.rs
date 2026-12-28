@@ -128,6 +128,24 @@ impl SharedBuffer {
         None
     }
 
+    /// 查找严格位于 `after` 之后的下一个已下载区间的起点（用于避免下载区间撞上后面的已下载段）
+    pub fn next_covered_start(&self, after: u64) -> Option<u64> {
+        let s = match self.inner.lock() {
+            Ok(g) => g,
+            Err(e) => e.into_inner(),
+        };
+        let mut best: Option<u64> = None;
+        for &(st, en) in &s.ranges {
+            if en <= after {
+                continue;
+            }
+            let start = st.max(after);
+            best = Some(best.map_or(start, |b| b.min(start)));
+            break;
+        }
+        best
+    }
+
     /// 已下好的连续前缀长度（从 0 起连续的字节数）
     pub fn contiguous_prefix(&self) -> u64 {
         let s = match self.inner.lock() {

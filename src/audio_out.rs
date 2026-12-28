@@ -47,9 +47,12 @@ impl Ring {
     fn push(&mut self, data: &[u8]) -> usize {
         let space = (self.cap() - self.len()) as usize;
         let n = data.len().min(space);
-        for i in 0..n {
-            let pos = ((self.write + i as u64) % self.cap()) as usize;
-            self.buf[pos] = data[i];
+        let cap = self.cap() as usize;
+        let wpos = (self.write % self.cap()) as usize;
+        let first = n.min(cap - wpos);
+        self.buf[wpos..wpos + first].copy_from_slice(&data[..first]);
+        if n > first {
+            self.buf[..n - first].copy_from_slice(&data[first..n]);
         }
         self.write += n as u64;
         n
@@ -58,9 +61,12 @@ impl Ring {
     fn pop(&mut self, out: &mut [u8]) -> usize {
         let avail = self.len() as usize;
         let n = out.len().min(avail);
-        for i in 0..n {
-            let pos = ((self.read + i as u64) % self.cap()) as usize;
-            out[i] = self.buf[pos];
+        let cap = self.cap() as usize;
+        let rpos = (self.read % self.cap()) as usize;
+        let first = n.min(cap - rpos);
+        out[..first].copy_from_slice(&self.buf[rpos..rpos + first]);
+        if n > first {
+            out[first..n].copy_from_slice(&self.buf[..n - first]);
         }
         self.read += n as u64;
         n
@@ -274,9 +280,10 @@ unsafe extern "C" fn audio_data_cb(
         return ffi::AAUDIO_CALLBACK_RESULT_CONTINUE as i32;
     }
 
-    let got = match ctx.ring.try_lock() {
+    // 临界区仅为几微秒的 memcpy，直接拿互斥锁避免 try_lock 失败整段丢弃一个 burst（咔哒爆音）
+    let got = match ctx.ring.lock() {
         Ok(mut r) => r.pop(out),
-        Err(_) => 0,
+        Err(e) => e.into_inner().pop(out),
     };
 
     if got < bytes {
@@ -303,7 +310,8 @@ unsafe impl Sync for AudioOutput {}
 impl AudioOutput {
     pub fn open(sample_rate: u32, channel_count: u32) -> Result<Self, String> {
         let bytes_per_frame = channel_count as usize * 2;
-        let capacity = (sample_rate as usize) * bytes_per_frame;
+        // 4 秒 PCM 环形缓冲：让音频余粮足以扛住边下边播的网络/解码抖动
+        let capacity = (sample_rate as usize) * bytes_per_frame * 4;
 
         let ring = Arc::new(Mutex::new(Ring::new(capacity)));
         let clock = PlayClock::new();
@@ -337,10 +345,11 @@ impl AudioOutput {
             );
             ffi::AAudioStreamBuilder_setSharingMode(builder, ffi::AAUDIO_SHARING_MODE_SHARED as i32);
             ffi::AAudioStreamBuilder_setUsage(builder, ffi::AAUDIO_USAGE_MEDIA as i32);
-            // 约 1 秒的内部缓冲容量，抵抗解码抖动与连播切换
+            // 给足内部缓冲容量上限（4 秒），随后再把实际内部水位收紧到少量 burst，
+            // 使 underrun 及时暴露、恢复迅速，且靠自有 4s 环形缓冲抗抖
             ffi::AAudioStreamBuilder_setBufferCapacityInFrames(
                 builder,
-                sample_rate as i32,
+                (sample_rate as i32) * 4,
             );
             ffi::AAudioStreamBuilder_setDataCallback(
                 builder,
@@ -356,6 +365,16 @@ impl AudioOutput {
                 drop(Box::from_raw(cb_raw));
                 return Err(format!("打开音频流失败: {open_status}"));
             }
+
+            // 把 AAudio 内部缓冲水位压到 4 个 burst（约 80ms 左右）：之前不显式设置，
+            // 内部水位可能堆积数百毫秒，一旦欠载或填静音恢复很慢
+            let burst = ffi::AAudioStream_getFramesPerBurst(stream).max(1);
+            let target_buf = burst * 4;
+            ffi::AAudioStream_setBufferSizeInFrames(stream, target_buf);
+            let real_buf = ffi::AAudioStream_getBufferSizeInFrames(stream);
+            crate::mxprobe::log_public(&format!(
+                "[Audio] AAudio burst={burst} 内部缓冲目标={target_buf} 实际={real_buf}帧"
+            ));
 
             let start_status = ffi::AAudioStream_requestStart(stream);
             if start_status != ffi::AAUDIO_OK as i32 {
@@ -473,10 +492,24 @@ impl AudioOutput {
 
     pub fn pause(&self) {
         self.clock.set_paused(true);
+        if let Ok(g) = self.stream_ptr.lock() {
+            if *g != 0 {
+                unsafe {
+                    ffi::AAudioStream_requestPause(*g as *mut ffi::AAudioStream);
+                }
+            }
+        }
     }
 
     pub fn resume(&self) {
         self.clock.set_paused(false);
+        if let Ok(g) = self.stream_ptr.lock() {
+            if *g != 0 {
+                unsafe {
+                    ffi::AAudioStream_requestStart(*g as *mut ffi::AAudioStream);
+                }
+            }
+        }
     }
 }
 

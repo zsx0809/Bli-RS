@@ -66,7 +66,7 @@ impl BiliClient {
     ///   调用方应当把首次生成的 buvid 存盘，之后一直复用。
     pub fn with_buvid(buvid: Option<String>) -> Result<Self> {
         let http = reqwest::Client::builder()
-            // JSON 接口 15 秒超时快速失败重试（媒体流下载走独立的 stream_http 25s 超时）。
+            // JSON 接口 15 秒超时快速失败重试（媒体流下载走独立的 stream_http，读空闲超时 8s）。
             // 旧版统一 120s 导致弱网时 playurl/详情请求卡死两分钟画面一直没反应。
             .timeout(Duration::from_secs(15))
             .connect_timeout(Duration::from_secs(10))
@@ -87,9 +87,13 @@ impl BiliClient {
             buvid: buvid.unwrap_or_else(gen_buvid3),
             auth: Arc::new(std::sync::RwLock::new(None)),
             auth_epoch: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            // 之前设 25s 总超时：网络稍慢时大分块还没下完就被整体掐断重下，
+            // 导致解码器永远卡在未下到的字节区间。改为 read_timeout（每次读操作空闲超时，
+            // 收到数据即重置），只有真正断流 8 秒才换源。
             stream_http: reqwest::Client::builder()
                 .connect_timeout(Duration::from_secs(8))
-                .timeout(Duration::from_secs(25))
+                .read_timeout(Duration::from_secs(8))
+                .pool_idle_timeout(Duration::from_secs(90))
                 .pool_max_idle_per_host(2)
                 .build()
                 .map_err(|e| Error::Network(format!("创建下载客户端失败: {e}")))?,
@@ -595,6 +599,9 @@ impl BiliClient {
     ///   追加写到 `resume_from` 之后，直接把缓存文件写坏！
     ///   所以这里严格要求：`status == 206` 且 `Content-Range` 起始位置与请求一致。
     ///
+    /// `on_progress(start, cur_end)` 返回 `false` 时，表示上层出现更高优先级的下载目标，
+    /// 提前收尾本块并把已落盘的字节作为 `Ok(written)` 正常返回（绝不报错重下这一段）。
+    ///
     /// 返回 Ok(本段实际写入字节数)。`Ok(0)` 仅在请求区间已超过已知总长度时出现。
     pub async fn download_stream_chunk(
         &self,
@@ -603,7 +610,7 @@ impl BiliClient {
         start_offset: u64,
         end_offset: u64,
         cancel: &std::sync::atomic::AtomicBool,
-        on_progress: &(dyn Fn(u64, u64) + Send + Sync),
+        on_progress: &(dyn Fn(u64, u64) -> bool + Send + Sync),
     ) -> Result<u64> {
         use std::io::{Seek, SeekFrom, Write};
         use std::sync::atomic::Ordering;
@@ -615,7 +622,7 @@ impl BiliClient {
             return Ok(0);
         }
 
-        let range = format!("bytes={start_offset}-{end_offset}");
+        let range = format!("bytes={start_offset}-{}", end_offset.saturating_sub(1));
         let mut last_err = Error::Network("未尝试下载".into());
         let n_urls = urls.len().min(4);
 
@@ -691,13 +698,20 @@ impl BiliClient {
                                 })?;
                                 written += allowed as u64;
                             }
-                            on_progress(start_offset, start_offset + written);
+                            let cont = on_progress(start_offset, start_offset + written);
+                            file.flush().ok();
+                            if !cont {
+                                return Ok(written);
+                            }
                             break;
                         }
                         file.write_all(&bytes)
                             .map_err(|e| Error::Other(format!("写入缓存文件失败: {e}")))?;
                         written += bytes.len() as u64;
-                        on_progress(start_offset, start_offset + written);
+                        if !on_progress(start_offset, start_offset + written) {
+                            file.flush().ok();
+                            return Ok(written);
+                        }
                     }
                     Ok(None) => break,
                     Err(e) => {

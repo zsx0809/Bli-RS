@@ -251,6 +251,9 @@ fn decode_loop(
         let mut first_pts: Option<i64> = None;
         let mut seek_drop_until_us: Option<i64> = None;
         let mut last_target_us: i64 = 0;
+        let mut refill_watermark: u64 = 0; // 补水滞回水位：低于高水位即继续补水，到高水位后暂停送输入
+        let mut pending_sample: Option<(i64, usize)> = None;
+        let mut sample_buf: Vec<u8> = vec![0u8; 1024 * 1024];
         // seek 未完成时的重试状态：(目标 us, 首次发起时刻, 上次尝试时刻, 已试次数)
         let mut pending_seek: Option<(i64, std::time::Instant, std::time::Instant, u32)> = None;
 
@@ -302,6 +305,7 @@ fn decode_loop(
                     seek_drop_until_us = if want_seek > 0 { Some(want_seek) } else { None };
                     output.seek_to(want_seek);
                     pending_seek = None;
+                    pending_sample = None;
                 } else {
                     // 目标区域还没下到时返回非 0：记录待重试，同时让解码器不要被卡在未完成状态
                     pending_seek = match pending_seek {
@@ -328,43 +332,66 @@ fn decode_loop(
             }
 
             // 若正在处于 seek 后需要丢弃旧 PCM 的阶段，不阻塞填充环形缓冲（输出侧已清空）
-            let allow_fill = output.buffered() < output.capacity_bytes() / 2
-                || seek_drop_until_us.is_some();
+            // 滞回水位：低于 0.4s 开始大量灌入，灌到 2.5s（容量 4s）再暂停，给网络抖动留足余粮
+            let cap_b = output.capacity_bytes();
+            let high_water = cap_b * 5 / 8;      // 2.5s
+            if refill_watermark == 0 {
+                if output.buffered() < high_water {
+                    refill_watermark = 1;
+                }
+            } else if output.buffered() >= high_water {
+                refill_watermark = 0;
+            }
+            let allow_fill = refill_watermark != 0 || seek_drop_until_us.is_some();
 
             // ---- 送输入 ----
             if !input_done && allow_fill {
-                match codec.dequeue_input_buffer(timeout) {
-                    Ok(DequeuedInputBufferResult::Buffer(mut buf)) => {
-                        let cap = buf.buffer_mut().len();
-                        let n = crate::video_decoder::raw_extractor::AMediaExtractor_readSampleData(
-                            ex,
-                            buf.buffer_mut().as_mut_ptr() as *mut u8,
-                            cap,
-                        );
-
-                        if n < 0 {
-                            let sample_time =
-                                crate::video_decoder::raw_extractor::AMediaExtractor_getSampleTime(ex);
-                            if buffer.is_finished() && sample_time < 0 {
+                if pending_sample.is_none() {
+                    let n = crate::video_decoder::raw_extractor::AMediaExtractor_readSampleData(
+                        ex,
+                        sample_buf.as_mut_ptr(),
+                        sample_buf.len(),
+                    );
+                    if n >= 0 {
+                        pending_sample = Some((crate::video_decoder::raw_extractor::AMediaExtractor_getSampleTime(ex), n as usize));
+                        crate::video_decoder::raw_extractor::AMediaExtractor_advance(ex);
+                    } else {
+                        let sample_time =
+                            crate::video_decoder::raw_extractor::AMediaExtractor_getSampleTime(ex);
+                        if buffer.is_finished() && sample_time < 0 {
+                            if let Ok(DequeuedInputBufferResult::Buffer(buf)) =
+                                codec.dequeue_input_buffer(Duration::from_millis(20))
+                            {
                                 const BUFFER_FLAG_END_OF_STREAM: u32 = 4;
                                 codec
                                     .queue_input_buffer(buf, 0, 0, 0, BUFFER_FLAG_END_OF_STREAM)
                                     .ok();
                                 input_done = true;
-                            } else {
-                                codec.queue_input_buffer(buf, 0, 0, 0, 0).ok();
-                                std::thread::sleep(Duration::from_millis(40));
                             }
                         } else {
-                            let pts =
-                                crate::video_decoder::raw_extractor::AMediaExtractor_getSampleTime(ex);
-                            let pts_us = if pts >= 0 { pts as u64 } else { 0 };
-                            codec.queue_input_buffer(buf, 0, n as usize, pts_us, 0).ok();
-                            crate::video_decoder::raw_extractor::AMediaExtractor_advance(ex);
+                            // 数据暂未就绪：完全不触碰 codec 输入槽（绝不塞 pts=0 的 0 字节假 AAC 帧）
+                            std::thread::sleep(Duration::from_millis(20));
                         }
                     }
-                    Ok(DequeuedInputBufferResult::TryAgainLater) => {}
-                    Err(e) => return Err(format!("音频 dequeue_input 失败: {e:?}")),
+                }
+                if !input_done {
+                    if let Some((pts, len)) = pending_sample {
+                        if sample_buf.len() >= len {
+                            match codec.dequeue_input_buffer(Duration::from_millis(2)) {
+                                Ok(DequeuedInputBufferResult::Buffer(mut buf)) => {
+                                    let dst = buf.buffer_mut();
+                                    let n = len.min(dst.len());
+                                    dst[..n].copy_from_slice(&sample_buf[..n]);
+                                    let pts_us = if pts >= 0 { pts as u64 } else { 0 };
+                                    if codec.queue_input_buffer(buf, 0, n, pts_us, 0).is_ok() {
+                                        pending_sample = None;
+                                    }
+                                }
+                                Ok(DequeuedInputBufferResult::TryAgainLater) => {}
+                                Err(e) => return Err(format!("音频 dequeue_input 失败: {e:?}")),
+                            }
+                        }
+                    }
                 }
             }
 
@@ -392,7 +419,13 @@ fn decode_loop(
                         output.clock.set_base_pts(pts_us);
                     }
 
-                    let pcm = buf.buffer();
+                    // 严格使用 BufferInfo 给出的有效区间 [offset, offset+size)！
+                    // ndk 的 buf.buffer() 返回整块分配容量，尾部未初始化/残留字节直接播放会产生爆音杂音。
+                    let full = buf.buffer();
+                    let info = buf.info();
+                    let off_b = (info.offset().max(0) as usize).min(full.len());
+                    let sz_b = (info.size().max(0) as usize).min(full.len().saturating_sub(off_b));
+                    let pcm = &full[off_b..off_b + sz_b];
                     let mut off = 0usize;
                     while off < pcm.len() && !stop.load(Ordering::Relaxed) {
                         if seek_target.load(Ordering::SeqCst) >= 0 {
@@ -465,4 +498,3 @@ fn decode_loop(
 
     Ok(())
 }
-
