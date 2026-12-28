@@ -412,6 +412,21 @@ let _ = env.call_method(&sv, "setVisibility", "(I)V", &[JValue::Int(0)]);
         SURFACE_VIEW.lock().map(|g| g.is_some()).unwrap_or(false)
     }
 
+    /// Activity 重建后，旧 SurfaceView 属于已经死掉的窗口，必须丢弃它的
+    /// 全局引用 —— 否则新窗口会一直「复用」那个挂在死窗口上的 View，
+    /// Surface 永远 isValid=false。
+    pub fn reset_for_new_window() {
+        if let Ok(mut g) = SURFACE_VIEW.lock() {
+            if g.take().is_some() {
+                crate::mxprobe::log_public("[Surface] 新窗口进入，丢弃旧 SurfaceView 引用");
+            }
+        }
+        if let Ok(mut lock) = LAST_LAYOUT.lock() {
+            *lock = None;
+        }
+        CUR_FULLSCREEN.store(false, Ordering::SeqCst);
+    }
+
     /// 显示 / 隐藏视频层
     pub fn set_visible(visible: bool) {
         crate::video_surface::run_on_ui_thread(move || {
@@ -1065,6 +1080,9 @@ let _ = env.call_method(&sv, "setVisibility", "(I)V", &[JValue::Int(0)]);
 pub fn create(_vm: *mut c_void, _activity: *mut c_void) -> bool {
     false
 }
+
+#[cfg(not(target_os = "android"))]
+pub fn reset_for_new_window() {}
 
 /// 把闭包排到 Android 的 Java 主线程执行。
 ///

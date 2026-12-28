@@ -377,6 +377,77 @@ pub fn stop_play() {
     crate::video_surface::hide_surface();
 }
 
+/// Activity 被系统销毁重建后，新窗口进来时复位所有进程级播放/评论状态。
+///
+/// 为什么必须做：android-activity 的 NativeActivity 在重建后会在**新线程**
+/// 重新调一次 android_main。Slint 的上下文是 thread_local，所以新线程能
+/// 正常建起新窗口；但本模块的 static（PLAY_SESSION、COMMENT_STATE、
+/// IN_BACKGROUND、CURRENT/AUDIO_DECODER 等）都是**进程级**的，还带着
+/// 上一个死窗口时代的状态。不复位会出现：
+///   - COMMENT_STATE.in_flight 卡在 true → 评论翻页永远被挡
+///   - IN_BACKGROUND 卡在 true → 回前台不重建视频解码器
+///   - CURRENT/AUDIO_DECODER 留着指向旧窗口的实例 → 白白占着音频设备
+pub fn reset_for_new_window() {
+    crate::mxprobe::log_public("[Window] 新窗口进入，复位进程级播放/评论状态");
+
+    // 1. 先停掉旧窗口时代残留的解码器 / 音频流 / 下载
+    stop_current();
+    // 旧 SurfaceView 挂在已销毁的 Activity 窗口上，引用必须丢弃
+    crate::video_surface::reset_for_new_window();
+
+    // 2. 会话与代数：让旧窗口时代所有在飞的请求/线程全部失效
+    PLAY_SESSION.fetch_add(1, Ordering::SeqCst);
+    POLLER_GEN.fetch_add(1, Ordering::SeqCst);
+    BG_RESUME_GEN.fetch_add(1, Ordering::SeqCst);
+    COMMENT_GEN.fetch_add(1, Ordering::SeqCst);
+
+    // 3. 评论分页状态整个清空
+    let keep_sort = COMMENT_STATE.lock().map(|g| g.sort).unwrap_or(1);
+    if let Ok(mut g) = COMMENT_STATE.lock() {
+        *g = CommentPage {
+            sort: keep_sort,
+            gen: COMMENT_GEN.load(Ordering::SeqCst),
+            ..CommentPage::default()
+        };
+    }
+
+    // 4. 生命周期标志复位：新窗口就是前台
+    IN_BACKGROUND.store(false, Ordering::SeqCst);
+    VIDEO_STOPPED_BY_BG.store(false, Ordering::SeqCst);
+    USER_WANTS_PLAY.store(false, Ordering::SeqCst);
+
+    // 5. 上一个视频的上下文清掉，避免新窗口误用
+    CURRENT_AID.store(0, Ordering::SeqCst);
+    CURRENT_CID.store(0, Ordering::SeqCst);
+    CURRENT_OWNER.store(0, Ordering::SeqCst);
+    DURATION_US.store(0, Ordering::SeqCst);
+    LAST_KNOWN_VIDEO_PTS_US.store(0, Ordering::SeqCst);
+    if let Ok(mut g) = CURRENT_BVID.lock() {
+        *g = None;
+    }
+    if let Ok(mut g) = CURRENT_RELATED.lock() {
+        g.clear();
+    }
+    if let Ok(mut g) = PENDING_STREAM.lock() {
+        g.take();
+    }
+    if let Ok(mut g) = CURRENT_BUFFER.lock() {
+        if let Some(b) = g.take() {
+            b.cancel();
+        }
+    }
+    if let Ok(mut g) = CURRENT_AUDIO_BUFFER.lock() {
+        if let Some(b) = g.take() {
+            b.cancel();
+        }
+    }
+    if let Ok(mut g) = DOWNLOAD_CANCELS.lock() {
+        for c in g.drain(..) {
+            c.store(true, Ordering::SeqCst);
+        }
+    }
+}
+
 /// 播放指定 bvid 并切换到二级页面。
 ///
 /// `auto_play == false` 时：只拉详情 + 封面 + 评论 + 相关推荐 + 播放地址，
@@ -431,6 +502,8 @@ pub fn play(window: slint::Weak<AppWindow>, bvid: String, auto_play: bool) {
         w.set_comments_loading_more(false);
         w.set_comments_has_more(true);
         w.set_comments_total(0);
+        w.set_comments_failed(false);
+        w.set_comments_loaded(false);
         w.set_reply_panel_open(false);
         w.set_reply_target("".into());
         let mut detail = w.get_current_detail();
@@ -465,16 +538,6 @@ pub fn play(window: slint::Weak<AppWindow>, bvid: String, auto_play: bool) {
     std::thread::spawn(move || {
         crate::mxprobe::log_public(&format!("=== 开启二级详情与播放 session={my_session} {bvid} ==="));
 
-        let rt = match tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-        {
-            Ok(rt) => rt,
-            Err(e) => {
-                report_fail_for(&w_clone, my_session, format!("初始化运行时失败: {e}"));
-                return;
-            }
-        };
 
         // 用全局 client —— 它身上带着登录态。
         // 自己 new 一个就是游客身份，playurl 只会给 360P/480P。
@@ -487,7 +550,7 @@ pub fn play(window: slint::Weak<AppWindow>, bvid: String, auto_play: bool) {
         };
 
         // 3.1 拉取视频详情
-        let detail_res = rt.block_on(client.video_detail(&bvid));
+        let detail_res = crate::block_on(client.video_detail(&bvid));
         if PLAY_SESSION.load(Ordering::SeqCst) != my_session {
             return;
         }
@@ -628,7 +691,7 @@ pub fn play(window: slint::Weak<AppWindow>, bvid: String, auto_play: bool) {
             let d = DESIRED_QN.load(Ordering::SeqCst);
             if d > 0 { d } else { 80 }
         };
-        let info = match rt.block_on(client.play_url_with_qn(&bvid, cid, qn_req)) {
+        let info = match crate::block_on(client.play_url_with_qn(&bvid, cid, qn_req)) {
             Ok(v) => v,
             Err(e) => {
                 report_fail_for(&w_clone, my_session, format!("获取播放地址失败: {e}"));
@@ -656,8 +719,7 @@ pub fn play(window: slint::Weak<AppWindow>, bvid: String, auto_play: bool) {
 
 fn spawn_up_stat(w_clone: slint::Weak<AppWindow>, client: bli_protocol::BiliClient, mid: u64, my_session: u64) {
     std::thread::spawn(move || {
-        let Ok(rt) = tokio::runtime::Builder::new_current_thread().enable_all().build() else { return };
-        let (follower, video_cnt) = rt.block_on(client.up_stat(mid));
+        let (follower, video_cnt) = crate::block_on(client.up_stat(mid));
         if PLAY_SESSION.load(Ordering::SeqCst) != my_session {
             return;
         }
@@ -677,8 +739,7 @@ fn spawn_up_stat(w_clone: slint::Weak<AppWindow>, client: bli_protocol::BiliClie
 
 fn spawn_related_load(w_clone: slint::Weak<AppWindow>, client: bli_protocol::BiliClient, bvid: String, my_session: u64) {
     std::thread::spawn(move || {
-        let Ok(rt) = tokio::runtime::Builder::new_current_thread().enable_all().build() else { return };
-        let mut rel_res = rt.block_on(client.related_videos(&bvid));
+        let mut rel_res = crate::block_on(client.related_videos(&bvid));
         for retry in 1..=3 {
             if PLAY_SESSION.load(Ordering::SeqCst) != my_session {
                 return;
@@ -688,7 +749,7 @@ fn spawn_related_load(w_clone: slint::Weak<AppWindow>, client: bli_protocol::Bil
             }
             crate::mxprobe::log_public(&format!("[Player] 相关推荐拉取失败，第 {retry} 次重试..."));
             std::thread::sleep(std::time::Duration::from_millis(800 * retry as u64));
-            rel_res = rt.block_on(client.related_videos(&bvid));
+            rel_res = crate::block_on(client.related_videos(&bvid));
         }
         if PLAY_SESSION.load(Ordering::SeqCst) != my_session {
             return;
@@ -1231,6 +1292,8 @@ pub fn spawn_comment_load(
     let _ = w_ui.upgrade_in_event_loop(|w| {
         w.set_comments_loading_more(true);
         w.set_comments_has_more(true);
+        w.set_comments_failed(false);
+        w.set_comments_loaded(false);
     });
 
     spawn_comment_page(window, client, aid, owner_mid, session, gen, sort, 1, String::new(), true);
@@ -1279,17 +1342,12 @@ fn spawn_comment_page(
     fresh: bool,
 ) {
     std::thread::spawn(move || {
-        let rt = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
-            Ok(r) => r,
-            Err(_) => {
-                mark_comment_load_failed(&window, session, gen, false);
-                return;
-            }
-        };
 
         let auth = crate::login::current();
         let is_login = auth.as_ref().map(|a| a.is_logged_in()).unwrap_or(false);
-        let res = rt.block_on(bli_protocol::auth::comments_page(
+        // 失败自动重试：网络抖动 / 连接被复用时偶发 error sending request，
+        // 不重试的话评论区会永远停在「评论加载中…」（用户实测反馈）。
+        let mut res = crate::block_on(bli_protocol::auth::comments_page(
             &client,
             auth.as_ref(),
             aid,
@@ -1297,6 +1355,28 @@ fn spawn_comment_page(
             pn,
             &next_offset,
         ));
+        for retry in 1..=3u64 {
+            if res.is_ok() {
+                break;
+            }
+            if PLAY_SESSION.load(Ordering::SeqCst) != session
+                || COMMENT_GEN.load(Ordering::SeqCst) != gen
+            {
+                return;
+            }
+            crate::mxprobe::log_public(&format!(
+                "[Comment] 第 {pn} 页拉取失败，第 {retry} 次重试..."
+            ));
+            std::thread::sleep(std::time::Duration::from_millis(500 * retry));
+            res = crate::block_on(bli_protocol::auth::comments_page(
+                &client,
+                auth.as_ref(),
+                aid,
+                sort,
+                pn,
+                &next_offset,
+            ));
+        }
 
         let json = match res {
             Ok(j) => j,
@@ -1337,6 +1417,12 @@ fn spawn_comment_page(
         };
 
         if !accept {
+            // 代数/会话已变（用户切了视频或重新拉第一页）：若当前仍是这一代
+            // 且 in_flight 还是自己置的，必须释放，否则翻页会被永久挡住。
+            let mut g = COMMENT_STATE.lock().unwrap_or_else(|e| e.into_inner());
+            if g.gen == gen && g.in_flight {
+                g.in_flight = false;
+            }
             return;
         }
 
@@ -1395,6 +1481,8 @@ fn spawn_comment_page(
 
             w.set_comments_loading_more(false);
             w.set_comments_has_more(cur_has_more);
+            w.set_comments_failed(false);
+            w.set_comments_loaded(true);
             if cur_total > 0 {
                 w.set_comments_total(cur_total as i32);
             }
@@ -1419,6 +1507,11 @@ fn mark_comment_load_failed(window: &slint::Weak<AppWindow>, session: u64, gen: 
     let _ = w.upgrade_in_event_loop(move |ui| {
         if PLAY_SESSION.load(Ordering::SeqCst) == session && COMMENT_GEN.load(Ordering::SeqCst) == gen {
             ui.set_comments_loading_more(false);
+            // 列表为空时 UI 会显示「评论加载失败 + 点击重试」，
+            // 绝不再永远停在「评论加载中…」
+            if ui.get_video_comments().row_count() == 0 {
+                ui.set_comments_failed(true);
+            }
         }
     });
 }
@@ -1638,20 +1731,12 @@ fn spawn_stream_download(
 
     std::thread::spawn(move || {
         use std::sync::atomic::Ordering as AtomOrd;
-        let rt_dl = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
-            Ok(r) => r,
-            Err(e) => {
-                crate::mxprobe::log_public(&format!("[{label}] 运行时创建失败: {e}"));
-                buffer_dl.fail();
-                return;
-            }
-        };
 
         // ---- 1. 探测总长度（多 URL 重试）----
-        let mut total_len = rt_dl.block_on(client.probe_content_length_multi(&urls_dl, Some(&cancel_dl)));
+        let mut total_len = crate::block_on(client.probe_content_length_multi(&urls_dl, Some(&cancel_dl)));
         if total_len.is_none() && !cancel_dl.load(AtomOrd::Relaxed) {
             std::thread::sleep(std::time::Duration::from_millis(300));
-            total_len = rt_dl.block_on(client.probe_content_length_multi(&urls_dl, Some(&cancel_dl)));
+            total_len = crate::block_on(client.probe_content_length_multi(&urls_dl, Some(&cancel_dl)));
         }
         match total_len {
             Some(n) => crate::mxprobe::log_public(&format!(
@@ -1773,7 +1858,7 @@ fn spawn_stream_download(
 
             next_seq_pos = range_end;
             let buffer_prog = buffer_dl.clone();
-            let res = rt_dl.block_on(client.download_stream_chunk(
+            let res = crate::block_on(client.download_stream_chunk(
                 &urls_dl,
                 &path_dl,
                 range_start,
@@ -1872,13 +1957,12 @@ fn freeze_decoders_at_end() {
 }
 
 fn fetch_fallback_next_bvid(session: u64, cur_bvid: Option<&str>) -> Option<String> {
-    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().ok()?;
     for attempt in 0..2 {
         if PLAY_SESSION.load(Ordering::SeqCst) != session {
             return None;
         }
         if let Some(client) = crate::client() {
-            if let Ok(page) = rt.block_on(client.recommend_feed(attempt as u32, 20)) {
+            if let Ok(page) = crate::block_on(client.recommend_feed(attempt as u32, 20)) {
                 let history = PLAYED_HISTORY.lock().ok().map(|g| g.clone()).unwrap_or_default();
                 for v in page.items {
                     if v.bvid != cur_bvid.unwrap_or("") && !history.contains(&v.bvid) {
@@ -2194,19 +2278,11 @@ pub fn fetch_rgba_blocking(url: &str) -> Option<(u32, u32, Vec<u8>)> {
 }
 
 fn fetch_rgba_rect(url: &str) -> Option<(u32, u32, Vec<u8>)> {
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .ok()?;
-    rt.block_on(download_raw_image(url, false))
+    crate::block_on(download_raw_image(url, false))
 }
 
 fn fetch_rgba_square(url: &str) -> Option<(u32, u32, Vec<u8>)> {
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .ok()?;
-    rt.block_on(download_raw_image(url, true))
+    crate::block_on(download_raw_image(url, true))
 }
 
 async fn download_raw_image(url: &str, square: bool) -> Option<(u32, u32, Vec<u8>)> {
@@ -2750,19 +2826,9 @@ pub fn set_quality(window: slint::Weak<AppWindow>, index: i32) {
             }
         };
 
-        let rt = match tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-        {
-            Ok(rt) => rt,
-            Err(e) => {
-                report_fail_for(&window, my_session, format!("初始化运行时失败: {e}"));
-                return;
-            }
-        };
 
         let qn_param = if qid > 0 { qid } else { 80 };
-        let info = match rt.block_on(client.play_url_with_qn(&bvid, cid, qn_param)) {
+        let info = match crate::block_on(client.play_url_with_qn(&bvid, cid, qn_param)) {
             Ok(v) => v,
             Err(e) => {
                 report_fail_for(&window, my_session, format!("获取播放地址失败: {e}"));
@@ -2975,12 +3041,11 @@ fn replay_current_in_place(window: slint::Weak<AppWindow>, bvid: String) {
             report_fail_for(&window, session, "初始化网络失败".into());
             return;
         };
-        let Ok(rt) = tokio::runtime::Builder::new_current_thread().enable_all().build() else { return };
         let qn = {
             let d = DESIRED_QN.load(Ordering::SeqCst);
             if d > 0 { d } else { 80 }
         };
-        match rt.block_on(client.play_url_with_qn(&bvid, cid, qn)) {
+        match crate::block_on(client.play_url_with_qn(&bvid, cid, qn)) {
             Ok(info) => {
                 if PLAY_SESSION.load(Ordering::SeqCst) != session {
                     return;

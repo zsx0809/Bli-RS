@@ -23,6 +23,44 @@ pub mod search;
 slint::include_modules!();
 
 // ==============================================================================
+// 全局 Tokio 运行时
+//
+// ★ 这里曾经有一个很难查的 bug：
+//
+//   每个后台线程各自 `Builder::new_current_thread()` 建一个临时 runtime，
+//   但 `reqwest::Client`（BiliClient）是**全局共享**的。
+//   hyper 的连接 driver 任务跑在「发起请求的那个 runtime」上；线程结束、
+//   runtime 被 drop，连接池里那条空闲连接就成了一具僵尸 ——
+//   下一个线程从池里取到它，立刻报
+//   `error sending request for url (...)`，重试（新建连接）又好了。
+//
+//   实测现象：每次起播的同一毫秒，评论第一页和相关推荐**同时**失败，
+//   评论没有重试，于是评论区永远停在「评论加载中…」。
+//
+//   修法：全 App 只有一个长驻 runtime，所有网络请求都在它上面跑，
+//   连接池里的连接永远有 driver 活着。
+// ==============================================================================
+pub fn runtime() -> &'static tokio::runtime::Runtime {
+    static RT: std::sync::OnceLock<tokio::runtime::Runtime> = std::sync::OnceLock::new();
+    RT.get_or_init(|| {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(4)
+            .thread_name("bli-net")
+            .enable_all()
+            .build()
+            .expect("创建全局 Tokio 运行时失败")
+    })
+}
+
+/// 在全局运行时上阻塞执行一个 future。
+///
+/// 调用方必须是普通 std 线程（不能是 tokio 运行时线程）——
+/// 本项目所有调用点都是 std::thread::spawn 出来的线程。
+pub fn block_on<F: std::future::Future>(fut: F) -> F::Output {
+    runtime().block_on(fut)
+}
+
+// ==============================================================================
 // 全局 BiliClient
 //
 // ★ 这里曾经有一个贯穿全 App 的 bug：每个模块各建一个 BiliClient。
@@ -84,14 +122,7 @@ pub fn client() -> Option<bli_protocol::BiliClient> {
             if is_new {
                 let c2 = c.clone();
                 std::thread::spawn(move || {
-                    let rt = match tokio::runtime::Builder::new_current_thread()
-                        .enable_all()
-                        .build()
-                    {
-                        Ok(rt) => rt,
-                        Err(_) => return,
-                    };
-                    match rt.block_on(c2.activate_buvid()) {
+                    match crate::block_on(c2.activate_buvid()) {
                         Ok(()) => {
                             crate::mxprobe::log_public("[Buvid] 游客 buvid 激活已发出");
                             settings::set_bool("buvid_activated", true);
@@ -319,7 +350,17 @@ fn android_main(app: slint::android::AndroidApp) {
     .unwrap();
 
     // 登记 JVM / Activity，用于系统手势排除区
-    android_window::init(app.vm_as_ptr(), app.activity_as_ptr());
+    //
+    // 返回 true 表示这是同一进程里的第二次 android_main ——
+    // 系统把 Activity 销毁重建了（切后台被回收 / 配置变更 / 从最近任务恢复）。
+    // 此时进程级的 static 还带着旧窗口时代的状态，必须复位，
+    // 否则会出现「评论区一直加载中」「等待渲染表面超时」这类症状。
+    let recreated = android_window::init(app.vm_as_ptr(), app.activity_as_ptr());
+    if recreated {
+        crate::mxprobe::log_public("[Window] 检测到 Activity 重建（同进程二次进入 android_main）");
+        player::reset_for_new_window();
+        search::reset_for_new_window();
+    }
 
     // 必须在 EGL surface 创建之前把窗口设为 TRANSLUCENT。
     //
@@ -678,6 +719,15 @@ fn android_main(app: slint::android::AndroidApp) {
             let c = client.clone();
             main_window.on_change_comment_sort(move |mode| {
                 player::set_comment_sort(c.clone(), mode);
+            });
+        }
+
+        // 评论加载失败后点击重试
+        {
+            let c = client.clone();
+            main_window.on_retry_comments(move || {
+                crate::mxprobe::log_public("[Comment] 用户点击重试");
+                player::reload_comments(c.clone(), player::current_bvid());
             });
         }
     }

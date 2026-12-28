@@ -328,8 +328,13 @@ export component AppWindow inherits Window {
     in-out property <int> comments_total: 0;
     /// 当前排序：0 = 最新，1 = 最热
     in-out property <int> comment_sort: 1;
+    /// 评论拉取失败（UI 显示错误态 + 点击重试）
+    in-out property <bool> comments_failed: false;
+    /// 第一页评论是否已成功返回
+    in-out property <bool> comments_loaded: false;
     callback load_more_comments();
     callback change_comment_sort(int);
+    callback retry_comments();
 
     in-out property <float> play_progress: 0.0;
     in property <string> play_time_total: "00:00";
@@ -658,8 +663,11 @@ export component AppWindow inherits Window {
         comments_has_more <=> root.comments_has_more;
         comments_total <=> root.comments_total;
         comment_sort <=> root.comment_sort;
+        comments_failed <=> root.comments_failed;
+        comments_loaded <=> root.comments_loaded;
         load_more_comments => { root.load_more_comments(); }
         change_comment_sort(mode) => { root.change_comment_sort(mode); }
+        retry_comments => { root.retry_comments(); }
 
         // 播放设置二级菜单
         set_auto_next <=> root.set_auto_next;

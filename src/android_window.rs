@@ -27,60 +27,89 @@ mod imp {
     use jni::objects::{JObject, JValue};
     use jni::JavaVM;
     use std::ffi::c_void;
-    use std::sync::OnceLock;
+    use std::sync::Mutex;
 
     struct Ctx {
         vm: JavaVM,
         activity: *mut c_void,
     }
 
-    /// AndroidApp 内部是 Arc<RwLock<..>>，可以安全 clone 并长期持有。
-    /// 存一份用于调度到 Java 主线程。
-    static APP: OnceLock<slint::android::AndroidApp> = OnceLock::new();
-
     unsafe impl Send for Ctx {}
     unsafe impl Sync for Ctx {}
 
-    static CTX: OnceLock<Ctx> = OnceLock::new();
+    /// ★ 必须是 Mutex 可覆盖，不能是 OnceLock！
+    ///
+    /// Activity 被系统销毁重建时（切后台被回收、配置变更、从最近任务恢复），
+    /// 系统会在**同一进程**里用新的 Activity 实例重新调一次 android_main。
+    /// 这时旧的 activity jobject 已经指向一个死掉的窗口：
+    ///   - 拿它 new SurfaceView → addView 到旧 decorView → Surface 永远不创建
+    ///     → 播放卡在「等待渲染表面超时」
+    ///   - 拿它 getWindow().setFormat(TRANSLUCENT) → 失败返回 false
+    ///     → Slint 窗口表面不透明，视频层被整个盖住（黑屏）
+    ///
+    /// OnceLock::set 第二次是静默失败，于是这些症状全都出现。
+    static CTX: Mutex<Option<Ctx>> = Mutex::new(None);
+
+    /// AndroidApp 内部是 Arc<RwLock<..>>，可以安全 clone 并长期持有。
+    /// 同样必须可覆盖：重建后的 AndroidApp 才是新 Activity 的。
+    static APP: Mutex<Option<slint::android::AndroidApp>> = Mutex::new(None);
 
     /// 由 android_main 在启动时登记 JVM 与 Activity（均来自 AndroidApp）
-    pub fn init(vm_ptr: *mut c_void, activity_ptr: *mut c_void) {
+    ///
+    /// 返回 true 表示这是**同一进程里的第二次及以后**的 android_main
+    /// （Activity 被系统销毁重建）。调用方需要据此复位进程级状态。
+    pub fn init(vm_ptr: *mut c_void, activity_ptr: *mut c_void) -> bool {
         // SAFETY: 指针由 android_activity 提供，在 AndroidApp 存活期间有效。
         let vm = unsafe { JavaVM::from_raw(vm_ptr.cast()) };
-        let Ok(vm) = vm else { return };
-        let _ = CTX.set(Ctx { vm, activity: activity_ptr });
+        let Ok(vm) = vm else { return false };
+        let mut recreated = false;
+        if let Ok(mut g) = CTX.lock() {
+            recreated = g.is_some();
+            *g = Some(Ctx { vm, activity: activity_ptr });
+        }
+        recreated
     }
 
     /// 登记 AndroidApp，供后续调度到 Java 主线程
     pub fn set_android_app(app: slint::android::AndroidApp) {
-        let _ = APP.set(app);
+        if let Ok(mut g) = APP.lock() {
+            *g = Some(app);
+        }
     }
 
     /// 取 AndroidApp 的副本（内部 Arc，clone 很便宜）
     pub fn android_app() -> Option<slint::android::AndroidApp> {
-        APP.get().cloned()
+        APP.lock().ok().and_then(|g| g.clone())
     }
 
     /// 给其他模块用的 activity 对象（JNI 全局引用的临时视图）
     pub fn activity_object() -> Option<JObject<'static>> {
-        let ctx = CTX.get()?;
-        // SAFETY: activity 是 AndroidApp 持有的全局引用，生命周期覆盖整个进程
+        let g = CTX.lock().ok()?;
+        let ctx = g.as_ref()?;
+        // SAFETY: activity 是当前 Activity 的 JNI 全局引用，由 AndroidApp 持有
         Some(unsafe { JObject::from_raw(ctx.activity.cast()) })
     }
 
     /// 给其他模块用的 JavaVM 句柄
     pub fn java_vm() -> Option<JavaVM> {
-        let vm = &CTX.get()?.vm;
+        let g = CTX.lock().ok()?;
+        let vm = &g.as_ref()?.vm;
         // JavaVM 内部是 Arc，clone 一份即可
         let raw = vm.get_java_vm_pointer();
         unsafe { JavaVM::from_raw(raw.cast()).ok() }
     }
 
     fn with_env<T>(f: impl FnOnce(&mut jni::JNIEnv, &JObject) -> T) -> Option<T> {
-        let ctx = CTX.get()?;
-        let mut env = ctx.vm.attach_current_thread().ok()?;
+        // 注意：不能持锁调用 f —— f 内部可能再调 activity_object() 等函数，会死锁。
+        let (vm, activity_ptr) = {
+            let g = CTX.lock().ok()?;
+            let ctx = g.as_ref()?;
+            (ctx.vm.get_java_vm_pointer(), ctx.activity)
+        };
+        let vm = unsafe { JavaVM::from_raw(vm.cast()).ok()? };
+        let mut env = vm.attach_current_thread().ok()?;
         // SAFETY: activity 是 JNI 全局引用，由 AndroidApp 持有
-        let activity = unsafe { JObject::from_raw(ctx.activity.cast()) };
+        let activity = unsafe { JObject::from_raw(activity_ptr.cast()) };
         Some(f(&mut env, &activity))
     }
 
@@ -581,7 +610,9 @@ pub use imp::{activity_object, android_app, cache_dir, display_density, fetch_mo
 
 /// 非 Android 平台（桌面调试）为空实现
 #[cfg(not(target_os = "android"))]
-pub fn init(_vm: *mut std::ffi::c_void, _activity: *mut std::ffi::c_void) {}
+pub fn init(_vm: *mut std::ffi::c_void, _activity: *mut std::ffi::c_void) -> bool {
+    false
+}
 
 #[cfg(not(target_os = "android"))]
 pub fn cache_dir() -> Option<String> {

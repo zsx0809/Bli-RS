@@ -248,6 +248,11 @@ fn cache_write(items: &[bli_protocol::recommend::VideoItem]) {
 ///
 /// 有本地缓存时**先显示缓存再静默刷新** —— 冷启动不再白屏等网络。
 pub fn load_feed(window: slint::Weak<AppWindow>, _fresh_idx: u32) {
+    // Activity 重建后新窗口进来时，上一轮在飞的请求可能已经随旧 UI 一起
+    // 失效但 IN_FLIGHT 还挂着 true —— 那会让首页永远加载不出来。
+    // 这里直接清掉：新窗口的第一屏加载不继承旧窗口的在飞状态。
+    IN_FLIGHT.store(false, Ordering::SeqCst);
+    PENDING_REFRESH.store(false, Ordering::SeqCst);
     // ---- 1. 有缓存：先铺屏，再后台刷新 ----
     if let Some(items) = cache_read() {
         let covers: Vec<(String, String)> = items
@@ -403,17 +408,6 @@ fn spawn_page_request(weak: slint::Weak<AppWindow>, mode: Mode, quiet: bool) {
     let req_gen = FEED_GEN.load(Ordering::SeqCst);
 
     std::thread::spawn(move || {
-        let rt = match tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-        {
-            Ok(rt) => rt,
-            Err(e) => {
-                IN_FLIGHT.store(false, Ordering::SeqCst);
-                report_error(&weak, format!("创建运行时失败: {e}"), mode, quiet);
-                return;
-            }
-        };
 
         // ★ 用 **Web 端** 推荐接口。
         //
@@ -433,7 +427,7 @@ fn spawn_page_request(weak: slint::Weak<AppWindow>, mode: Mode, quiet: bool) {
         //
         //   PiliPlus 的 appRcmd 开关默认确实是 true，但用户实际看到
         //   哪一档取决于他自己切过什么 —— 不能拿默认值当结论。
-        let result = rt.block_on(async {
+        let result = crate::block_on(async {
             let client = crate::client().ok_or_else(|| "初始化网络失败".to_string())?;
             client
                 .recommend_feed(fresh_idx, 20)

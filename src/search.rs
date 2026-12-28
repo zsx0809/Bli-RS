@@ -140,6 +140,15 @@ pub fn reset_and_exit(window: slint::Weak<AppWindow>) {
     exit_search(window);
 }
 
+/// Activity 重建（新窗口）时复位发现页的「已加载」标志。
+///
+/// 那个标志是进程级的：旧窗口拉过之后置 true，新窗口进来就不会再拉，
+/// 发现页永远是空的。进程级状态必须跟着新窗口一起复位。
+pub fn reset_for_new_window() {
+    DISCOVERY_LOADED.store(false, Ordering::SeqCst);
+    SUGGEST_GEN.fetch_add(1, Ordering::SeqCst);
+}
+
 // ==============================================================================
 // 历史记录
 // ==============================================================================
@@ -201,18 +210,8 @@ fn load_discovery(weak: slint::Weak<AppWindow>) {
     }
 
     std::thread::spawn(move || {
-        let rt = match tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-        {
-            Ok(rt) => rt,
-            Err(e) => {
-                crate::mxprobe::log_public(&format!("[Search] 发现页运行时失败: {e}"));
-                return;
-            }
-        };
 
-        rt.block_on(async {
+        crate::block_on(async {
             let Some(client) = crate::client() else { return };
 
             // 默认搜索词（作为 placeholder）
@@ -282,15 +281,8 @@ pub fn on_text_changed(window: slint::Weak<AppWindow>, text: String) {
         }
 
         let Some(client) = crate::client() else { return };
-        let rt = match tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-        {
-            Ok(rt) => rt,
-            Err(_) => return,
-        };
 
-        let result = rt.block_on(async {
+        let result = crate::block_on(async {
             tokio::time::timeout(
                 std::time::Duration::from_secs(8),
                 client.search_suggest(&trimmed),
@@ -560,19 +552,8 @@ fn spawn_search_request(window: slint::Weak<AppWindow>, is_more: bool, gen: u64)
     };
 
     std::thread::spawn(move || {
-        let rt = match tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-        {
-            Ok(rt) => rt,
-            Err(e) => {
-                finish_in_flight(gen);
-                report_error(&window, format!("创建运行时失败: {e}"), is_more, gen);
-                return;
-            }
-        };
 
-        let result: Result<PageOutcome, String> = rt.block_on(async {
+        let result: Result<PageOutcome, String> = crate::block_on(async {
             let client = crate::client().ok_or_else(|| "网络客户端未初始化".to_string())?;
             if tab == 1 {
                 client
@@ -909,13 +890,6 @@ fn spawn_image_batches(items: Vec<(String, String)>) {
     }
 
     std::thread::spawn(move || {
-        let rt = match tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-        {
-            Ok(rt) => rt,
-            Err(_) => return,
-        };
 
         let client = match reqwest::Client::builder()
             .timeout(std::time::Duration::from_secs(12))
@@ -925,7 +899,7 @@ fn spawn_image_batches(items: Vec<(String, String)>) {
             Err(_) => return,
         };
 
-        rt.block_on(async {
+        crate::block_on(async {
             const CONCURRENCY: usize = 6;
             let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(CONCURRENCY));
             let mut tasks = Vec::with_capacity(items.len());

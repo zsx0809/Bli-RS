@@ -146,18 +146,8 @@ pub fn restore(client: bli_protocol::BiliClient) {
 
     let client_for_check = client.clone();
     std::thread::spawn(move || {
-        let rt = match tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-        {
-            Ok(rt) => rt,
-            Err(e) => {
-                crate::mxprobe::log_public(&format!("[Login] restore 运行时创建失败: {e}"));
-                return;
-            }
-        };
 
-        rt.block_on(async {
+        crate::block_on(async {
             let http = match reqwest::Client::builder()
                 .timeout(std::time::Duration::from_secs(15))
                 .build()
@@ -356,19 +346,8 @@ pub fn start(window: &AppWindow, client: bli_protocol::BiliClient) {
 
     let w_weak = window.as_weak();
     std::thread::spawn(move || {
-        let rt = match tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-        {
-            Ok(rt) => rt,
-            Err(e) => {
-                finish(gen);
-                report(&w_weak, format!("创建运行时失败: {e}"));
-                return;
-            }
-        };
 
-        rt.block_on(async {
+        crate::block_on(async {
             let http = match reqwest::Client::builder()
                 .timeout(std::time::Duration::from_secs(20))
                 .build()
@@ -617,19 +596,8 @@ pub fn post_comment(
     }
 
     std::thread::spawn(move || {
-        let rt = match tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-        {
-            Ok(rt) => rt,
-            Err(e) => {
-                finish_sending(&w_weak);
-                report_comment(&w_weak, format!("创建运行时失败: {e}"));
-                return;
-            }
-        };
 
-        rt.block_on(async {
+        crate::block_on(async {
             let http = match reqwest::Client::builder()
                 .timeout(std::time::Duration::from_secs(20))
                 .build()

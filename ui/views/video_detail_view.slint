@@ -155,8 +155,14 @@ export component VideoDetailView inherits Rectangle {
     in-out property <int> comments_total: 0;
     /// 排序：0 = 按时间，1 = 按热度。默认热度（和 B 站一致）
     in-out property <int> comment_sort: 1;
+    /// 评论拉取是否失败。失败时显示错误提示 + 点击重试，
+    /// 不能永远停在「评论加载中…」（用户实测反馈的问题）。
+    in-out property <bool> comments_failed: false;
+    /// 第一页评论是否已经成功返回（用于区分「还在加载」和「真的没有评论」）
+    in-out property <bool> comments_loaded: false;
     callback change_comment_sort(int);
     callback load_more_comments();
+    callback retry_comments();
 
     // ----------------------------------------------------------------------
     // 浮动"写评论"按钮（FAB）
@@ -1652,10 +1658,45 @@ export component VideoDetailView inherits Rectangle {
                     if root.comments.length == 0 : Rectangle {
                         height: 140px;
 
-                        Text {
-                            text: root.logged_in
-                                ? "评论加载中…"
-                                : "登录后可见完整评论";
+                        if root.comments_failed : VerticalLayout {
+                            alignment: center;
+                            spacing: 10px;
+
+                            Text {
+                                text: "评论加载失败";
+                                color: Theme.on_surface_variant;
+                                font-size: 14px;
+                                horizontal-alignment: center;
+                            }
+
+                            Rectangle {
+                                width: 96px;
+                                height: 32px;
+                                border-radius: 16px;
+                                background: retry_touch.pressed
+                                    ? Theme.surface_container_high
+                                    : Theme.surface_variant;
+
+                                Text {
+                                    text: "点击重试";
+                                    color: Theme.primary;
+                                    font-size: 13px;
+                                    horizontal-alignment: center;
+                                    vertical-alignment: center;
+                                }
+
+                                retry_touch := TouchArea {
+                                    clicked => { root.retry_comments(); }
+                                }
+                            }
+                        }
+
+                        if !root.comments_failed : Text {
+                            text: root.comments_loaded
+                                ? "还没有评论"
+                                : (root.logged_in
+                                    ? "评论加载中…"
+                                    : "登录后可见完整评论");
                             color: Theme.on_surface_variant;
                             font-size: 14px;
                             horizontal-alignment: center;

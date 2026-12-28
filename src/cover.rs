@@ -86,16 +86,6 @@ pub fn avatar_thumbnail_url(raw: &str) -> String {
 /// （480x270 RGBA 是 518KB，大 18 倍，而解码一次只要几毫秒）。
 pub fn spawn_cover_loader(items: Vec<(String, String)>, tx: Sender<DecodedCover>) {
     std::thread::spawn(move || {
-        let rt = match tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-        {
-            Ok(rt) => rt,
-            Err(e) => {
-                log::warn!("封面加载：创建运行时失败: {e}");
-                return;
-            }
-        };
 
         let client = match reqwest::Client::builder()
             .timeout(std::time::Duration::from_secs(12))
@@ -119,7 +109,7 @@ pub fn spawn_cover_loader(items: Vec<(String, String)>, tx: Sender<DecodedCover>
         // 也不会因为同时开太多连接而拖慢首屏的文字请求。
         const CONCURRENCY: usize = 6;
 
-        rt.block_on(async move {
+        crate::block_on(async move {
             let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(CONCURRENCY));
             let mut tasks = Vec::with_capacity(items.len());
 
