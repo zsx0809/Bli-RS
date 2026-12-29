@@ -24,6 +24,7 @@ pub struct AudioDecoder {
     stop: Arc<AtomicBool>,
     read_stop: Arc<AtomicBool>,
     seek_target_us: Arc<AtomicI64>,
+    ended: Arc<AtomicBool>,
     pub output: Arc<AudioOutput>,
     buffer: Arc<crate::stream_source::SharedBuffer>,
     handle: Option<std::thread::JoinHandle<()>>,
@@ -37,8 +38,10 @@ impl AudioDecoder {
     ) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
         let read_stop = Arc::new(AtomicBool::new(false));
+        let ended = Arc::new(AtomicBool::new(false));
         let stop_for_thread = stop.clone();
         let read_stop_for_thread = read_stop.clone();
+        let ended_for_thread = ended.clone();
         let seek = Arc::new(AtomicI64::new(-1));
         let seek_for_thread = seek.clone();
         let out_for_thread = output.clone();
@@ -51,6 +54,7 @@ impl AudioDecoder {
                 &stop_for_thread,
                 read_stop_for_thread,
                 &seek_for_thread,
+                &ended_for_thread,
             ) {
                 on_error(e);
             }
@@ -60,13 +64,20 @@ impl AudioDecoder {
             stop,
             read_stop,
             seek_target_us: seek,
+            ended,
             output,
             buffer,
             handle: Some(handle),
         }
     }
 
+    /// 音频流是否已读到真正的末尾（EOS 且暂停/驻留中）。seek 后自动复位。
+    pub fn has_ended(&self) -> bool {
+        self.ended.load(Ordering::Relaxed)
+    }
+
     pub fn request_seek(&self, pts_us: i64) {
+        self.ended.store(false, Ordering::Relaxed);
         self.seek_target_us.store(pts_us.max(0), Ordering::SeqCst);
         self.output.clear();
         self.output.clock.reseek_to(pts_us.max(0));
@@ -154,6 +165,7 @@ fn decode_loop(
     stop: &AtomicBool,
     read_stop: Arc<AtomicBool>,
     seek_target: &AtomicI64,
+    ended_flag: &AtomicBool,
 ) -> Result<(), String> {
 
     unsafe {
@@ -300,6 +312,7 @@ fn decode_loop(
                     codec.flush().ok();
                     input_done = false;
                     audio_ended = false;
+                    ended_flag.store(false, Ordering::Relaxed);
                     first_pts = None;
                     last_target_us = want_seek;
                     seek_drop_until_us = if want_seek > 0 { Some(want_seek) } else { None };
@@ -461,6 +474,7 @@ fn decode_loop(
 
                     if eos {
                         audio_ended = true;
+                        ended_flag.store(true, Ordering::Relaxed);
                         crate::mxprobe::log_public(&format!(
                             "[Audio] 音频流读到 EOS（不退出解码线程，驻留等待可能的循环/seek） underrun={}",
                             output.underrun_count()

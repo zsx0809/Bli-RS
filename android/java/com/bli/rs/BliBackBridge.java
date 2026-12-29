@@ -73,6 +73,32 @@ public class BliBackBridge implements OnBackInvokedCallback {
         }
     }
 
+    public static Activity currentActivity() {
+        return sActivity;
+    }
+
+    /** Android 13+ 通知权限动态申请（无参版本，供 Rust 直接调用）。 */
+    public static void ensureNotificationPermissionSelf() {
+        Activity act = sActivity;
+        if (act != null) ensureNotificationPermission(act);
+    }
+
+    /** Android 13+ 通知权限动态申请（未授予时媒体卡片在部分系统下拉栏中不展示）。 */
+    public static void ensureNotificationPermission(Activity activity) {
+        if (Build.VERSION.SDK_INT < 33 || activity == null) return;
+        final Activity act = activity;
+        activity.runOnUiThread(new Runnable() {
+            @Override public void run() {
+                try {
+                    if (act.checkSelfPermission("android.permission.POST_NOTIFICATIONS")
+                            != android.content.pm.PackageManager.PERMISSION_GRANTED) {
+                        act.requestPermissions(new String[]{"android.permission.POST_NOTIFICATIONS"}, 4201);
+                    }
+                } catch (Throwable ignored) {}
+            }
+        });
+    }
+
     public static synchronized void registerBack(final Activity activity) {
         if (Build.VERSION.SDK_INT < 33 || activity == null) return;
         sActivity = activity;

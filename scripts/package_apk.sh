@@ -61,6 +61,46 @@ if [ "${SKIP_PATCHELF:-0}" != "1" ] && command -v patchelf >/dev/null 2>&1; then
 fi
 echo "    使用产物: ${SO_PATH#$PROJECT_ROOT/}"
 
+# 若存在 Java 源码且具备 javac + d8 + android.jar，先编译最新 classes.dex 覆盖预编译产物；
+# 编译失败或环境缺失时回退使用仓库内已提交的 android/dex/classes.dex。
+if ls "$PROJECT_ROOT/android/java/com/bli/rs/"*.java >/dev/null 2>&1; then
+    D8_BIN="$(command -v d8 || true)"
+    if [ -z "$D8_BIN" ] && [ -n "${ANDROID_HOME:-}" ]; then
+        BT=$(ls -1 "$ANDROID_HOME/build-tools" 2>/dev/null | sort -V | tail -1 || true)
+        if [ -n "$BT" ] && [ -x "$ANDROID_HOME/build-tools/$BT/d8" ]; then
+            D8_BIN="$ANDROID_HOME/build-tools/$BT/d8"
+        fi
+    fi
+    if [ -z "$D8_BIN" ]; then
+        for cand in "$HOME/Android/Sdk/build-tools"/*/d8; do
+            if [ -x "$cand" ]; then D8_BIN="$cand"; fi
+        done
+    fi
+    JAVAC_BIN="$(command -v javac || true)"
+    AJAR="${ANDROID_JAR}"
+    if [ ! -f "$AJAR" ] && [ -n "${ANDROID_HOME:-}" ] && [ -f "$ANDROID_HOME/platforms/android-35/android.jar" ]; then
+        AJAR="$ANDROID_HOME/platforms/android-35/android.jar"
+    fi
+    if [ ! -f "$AJAR" ]; then
+        AJAR="$HOME/Android/Sdk/platforms/android-35/android.jar"
+    fi
+    if [ -n "$JAVAC_BIN" ] && [ -n "$D8_BIN" ] && [ -f "$AJAR" ]; then
+        echo "    检测到 javac + d8，现场编译最新 Java 桥接层..."
+        mkdir -p "$BUILD_DIR/javac_out" "$BUILD_DIR/d8_out"
+        if "$JAVAC_BIN" -source 11 -target 11 -classpath "$AJAR" \
+            -d "$BUILD_DIR/javac_out" "$PROJECT_ROOT/android/java/com/bli/rs/"*.java; then
+            D8_OUT_ABS="$(cd "$BUILD_DIR/d8_out" && pwd)"
+            if (cd "$BUILD_DIR/javac_out" && "$D8_BIN" --lib "$AJAR" --min-api 26 --output "$D8_OUT_ABS" $(find . -name '*.class')); then
+                if [ -f "$D8_OUT_ABS/classes.dex" ]; then
+                    mkdir -p "$PROJECT_ROOT/android/dex"
+                    cp "$D8_OUT_ABS/classes.dex" "$PROJECT_ROOT/android/dex/classes.dex"
+                    echo "    已更新 android/dex/classes.dex"
+                fi
+            fi
+        fi
+    fi
+fi
+
 python3 -c "
 import zipfile
 apk_path = '$BUILD_DIR/base.apk'
@@ -73,7 +113,7 @@ dex_path = '$PROJECT_ROOT/android/dex/classes.dex'
 if __import__('os').path.exists(dex_path):
     with zipfile.ZipFile(apk_path, 'a', compression=zipfile.ZIP_STORED) as z:
         z.write(dex_path, 'classes.dex')
-    print('    已注入预编译 classes.dex（BliBackBridge 返回手势接管）')
+    print('    已注入预编译 classes.dex（BliBackBridge 返回手势接管 + BliMediaService 媒体会话）')
 "
 
 echo "==> [4/5] 执行 4 字节与 4KB 页面内存对齐 (zipalign)..."

@@ -22,6 +22,7 @@ pub mod audio_decoder;
 pub mod feed;
 pub mod login;
 pub mod search;
+pub mod media_session;
 
 slint::include_modules!();
 
@@ -221,6 +222,18 @@ pub extern "system" fn Java_com_bli_rs_BliBackBridge_nativeOnBack(
         Ok(true) => jni::sys::JNI_TRUE,
         _ => jni::sys::JNI_FALSE,
     }
+}
+
+/// Java 侧 `com.bli.rs.BliMediaService.nativeMediaCommand(int, long)` 回调：处理下拉控制栏/蓝牙媒体键命令。
+#[cfg(target_os = "android")]
+#[no_mangle]
+pub extern "system" fn Java_com_bli_rs_BliMediaService_nativeMediaCommand(
+    _env: jni::JNIEnv,
+    _class: jni::objects::JClass,
+    action: jni::sys::jint,
+    value: jni::sys::jlong,
+) {
+    crate::media_session::handle_media_command(action as i32, value as i64);
 }
 
 /// 应用完整色板：明暗双套 + Monet 覆盖

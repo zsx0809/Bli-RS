@@ -582,6 +582,17 @@ mod imp {
         .flatten()
     }
 
+    /// 申请通知权限（Android 13+），确保下拉媒体卡片可见
+    pub fn ensure_notification_permission() {
+        let _ = with_env(|env, _| {
+            let Some(cls) = find_bridge_class(env) else { return; };
+            let _ = env.call_static_method(cls, "ensureNotificationPermissionSelf", "()V", &[]);
+            if env.exception_check().unwrap_or(false) {
+                let _ = env.exception_clear();
+            }
+        });
+    }
+
     /// 获取 Android 应用的内部缓存目录 (Context.getCacheDir().getAbsolutePath())
     pub fn cache_dir() -> Option<String> {
         with_env(|env, activity| {
@@ -601,7 +612,10 @@ mod imp {
 }
 
 #[cfg(target_os = "android")]
-pub use imp::{activity_object, android_app, cache_dir, display_density, fetch_monet, files_dir, ime_height_px, init, is_dark, java_vm, register_back_bridge, set_android_app, set_exclusion, set_translucent_window, status_bar_height_px};
+pub use imp::{activity_object, android_app, cache_dir, display_density, ensure_notification_permission, fetch_monet, files_dir, ime_height_px, init, is_dark, java_vm, register_back_bridge, set_android_app, set_exclusion, set_translucent_window, status_bar_height_px};
+
+#[cfg(not(target_os = "android"))]
+pub fn ensure_notification_permission() {}
 
 /// 非 Android 平台（桌面调试）为空实现
 #[cfg(not(target_os = "android"))]

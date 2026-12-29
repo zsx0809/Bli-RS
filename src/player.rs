@@ -42,6 +42,9 @@ static VIDEO_SIZE: Mutex<Option<(i32, i32)>> = Mutex::new(None);
 /// 全局播放会话序列号，杜绝多任务并发争抢 Surface 与 Codec 冲突
 static PLAY_SESSION: AtomicU64 = AtomicU64::new(0);
 
+/// 当前视频标题 / UP 主 / 封面 URL 快照（供后台媒体卡片同步，无需跨线程读 Slint 属性）
+static LAST_META_INFO: Mutex<Option<(String, String, String)>> = Mutex::new(None);
+
 /// 当前视频的 aid / bvid / UP mid。
 ///
 /// 登录状态变化后要重新拉评论区（未登录 3 条，登录后 20 条/页），
@@ -201,6 +204,7 @@ fn report_fail_for(window: &slint::Weak<AppWindow>, session: u64, msg: String) {
 
 /// 当前是否处于后台（后台时视频解码器应为 None）
 static IN_BACKGROUND: AtomicBool = AtomicBool::new(false);
+
 /// 进后台时是否主动停掉了视频解码器（回前台只在这种情况下才重建，避免重复叠解码器）
 static VIDEO_STOPPED_BY_BG: AtomicBool = AtomicBool::new(false);
 /// 前台视频重建防重入锁（1.5s 窗口内只允许一个重建任务执行）
@@ -519,6 +523,7 @@ pub fn stop_play() {
     PLAY_SESSION.fetch_add(1, Ordering::SeqCst);
     BG_RESUME_GEN.fetch_add(1, Ordering::SeqCst);
     stop_current();
+    crate::media_session::clear_media_session();
     // 用 alpha=0 隐藏，不销毁 Surface。
     // 曾经这里走 INVISIBLE，结果返回后再进下一个视频 Surface 再也 attach
     // 不回来（isValid 恒 false），一路刷到「等待渲染表面超时」。
@@ -870,6 +875,8 @@ pub fn play(window: slint::Weak<AppWindow>, bvid: String, auto_play: bool) {
     if let Ok(mut g) = CURRENT_BVID.lock() {
         *g = Some(bvid.clone());
     }
+    // 立即用新 bvid 重置媒体卡片归属（清掉上一集残留封面与进度），详情接口返回后再推真实标题/UP主
+    crate::media_session::reset_for_bvid(&bvid);
     if let Ok(mut h) = PLAYED_HISTORY.lock() {
         if !h.contains(&bvid) {
             if h.len() > 50 {
@@ -991,6 +998,11 @@ pub fn play(window: slint::Weak<AppWindow>, bvid: String, auto_play: bool) {
                 };
 
                 let w_detail = w_clone.clone();
+                let meta_tuple = (raw.title.clone(), raw.author.clone(), pic_url.clone());
+                if let Ok(mut g) = LAST_META_INFO.lock() {
+                    *g = Some(meta_tuple.clone());
+                }
+                crate::media_session::set_metadata(bvid.clone(), meta_tuple.0.clone(), meta_tuple.1.clone(), meta_tuple.2.clone());
                 let _ = w_detail.upgrade_in_event_loop(move |w| {
                     if PLAY_SESSION.load(Ordering::SeqCst) != my_session {
                         return;
@@ -1372,6 +1384,15 @@ fn start_from_playinfo(
     DURATION_US.store(dur_us, Ordering::SeqCst);
     crate::mxprobe::log_public(&format!("[Player] 总时长: {}s", info.duration));
 
+    // 同步标题/UP主/封面到下拉控制栏 MediaSession（若详情已先返回，直接用真实标题立即推；否则等详情返回时推）
+    let ready_meta = LAST_META_INFO.lock().ok().and_then(|g| g.clone());
+    if let Some((ref title, ref author, ref pic)) = ready_meta {
+        if !title.starts_with("视频 BV") {
+            crate::media_session::set_metadata(bvid.clone(), title.clone(), author.clone(), pic.clone());
+        }
+    }
+    crate::media_session::publish_now(0, true);
+
     let auto_now = auto_play || USER_WANTS_PLAY.load(Ordering::SeqCst);
     if !auto_now {
         crate::mxprobe::log_public("[Player] 自动播放已关闭，等待用户手动起播");
@@ -1492,13 +1513,33 @@ fn start_playback(
         return;
     }
 
-    // 3.6 等 Surface 就绪（返回 RAII NativeWindowRef，引用计数 +1）
-    let Some(win_ref) = wait_surface() else {
-        vcancel.store(true, Ordering::Relaxed);
-        report_fail_for(&w_clone, my_session, "等待渲染表面超时".into());
-        return;
+    // 3.6 后台切集（如下拉控制栏点「下一个」）：Activity 处于后台时 Surface 已销毁，
+    // 若死等 Surface 超时就会直接失败并把音频也停掉。
+    // 因此后台起播不等待 Surface，直接进入纯音频模式（视频流照常下载进 CURRENT_BUFFER，
+    // 回前台时由 resume_video_after_background 复用缓冲与音频时钟起画面）。
+    let pure_bg_start = IN_BACKGROUND.load(Ordering::SeqCst);
+    let win_opt = if pure_bg_start {
+        crate::mxprobe::log_public("[Player] 后台起播：跳过等待 Surface，直接启动音频链路");
+        None
+    } else {
+        match wait_surface() {
+            Some(w) => {
+                crate::mxprobe::log_public("[Player] Surface 就绪");
+                Some(w)
+            }
+            None => {
+                // 极端情况：wait_surface 期间 App 刚切到后台，降级为纯音频起播而非报错失败
+                if IN_BACKGROUND.load(Ordering::SeqCst) {
+                    crate::mxprobe::log_public("[Player] 等 Surface 期间切入后台，降级为纯音频起播");
+                    None
+                } else {
+                    vcancel.store(true, Ordering::Relaxed);
+                    report_fail_for(&w_clone, my_session, "等待渲染表面超时".into());
+                    return;
+                }
+            }
+        }
     };
-    crate::mxprobe::log_public("[Player] Surface 就绪");
 
     if PLAY_SESSION.load(Ordering::SeqCst) != my_session {
         crate::mxprobe::log_public(&format!("[Session] 会话 {my_session} 已失效，放弃起播"));
@@ -1588,6 +1629,26 @@ fn start_playback(
             old.cancel();
         }
     }
+
+    // 纯后台起播：不创建视频解码器，直接按音频时钟播放声音并开启进度轮询
+    if win_opt.is_none() {
+        if let Some(ref clk) = shared_clock {
+            clk.set_video_master(false);
+            clk.set_fg_catchup(false);
+            clk.set_paused(false);
+        }
+        crate::mxprobe::log_public("[Player] 后台纯音频模式：已放开音频时钟，启动进度轮询");
+        if let Some(w) = crate::login::global_window() {
+            let _ = w.upgrade_in_event_loop(|ui| {
+                ui.set_play_paused(false);
+                ui.set_awaiting_play(false);
+                ui.set_playback_started(true);
+            });
+        }
+        spawn_progress_poller(w_clone.clone(), my_session, duration_us);
+        return;
+    }
+    let win_ref = win_opt.unwrap();
 
     // 前台正常起播：采用「视频为主、音频追视频」模式（画面按自身节拍平滑播放，音频门控贴画面，绝不因下载慢丢画面帧）
     if let Some(ref clk) = shared_clock {
@@ -2586,6 +2647,7 @@ fn spawn_progress_poller(window: slint::Weak<AppWindow>, session: u64, duration_
     let poller_gen = POLLER_GEN.fetch_add(1, Ordering::SeqCst) + 1;
     std::thread::spawn(move || {
         let mut handled_end = false;
+        let mut media_sync_tick = 8u32; // 让首轮先同步一次初始位置
         let mut poller_notified_ready = false;
         let mut prev_raw_pts: i64 = -1;
         let mut last_seek_gen = 0u64;
@@ -2597,22 +2659,60 @@ fn spawn_progress_poller(window: slint::Weak<AppWindow>, session: u64, duration_
                 return;
             }
 
-            // 后台时不推送进度条（UI 也不可见），但仍保留连播结束判定
-            let snap = match CURRENT.lock() {
-                Ok(cur) => cur.as_ref().map(|d| {
-                    (
-                        d.controls.last_pts_us(),
-                        d.controls.has_ended(),
-                        d.controls.seek_serial(),
-                        d.controls.is_paused(),
-                    )
-                }),
-                Err(_) => None,
+            // 后台无视频解码器时（纯音频后台播放）：以音频解码器 EOS + 音频时钟驱动进度与连播判定
+            let has_video = CURRENT.lock().map(|c| c.is_some()).unwrap_or(false);
+            let (pts, ended, seek_gen, _v_paused) = if !has_video {
+                let audio_pos = AUDIO_CLOCK
+                    .lock()
+                    .ok()
+                    .and_then(|g| g.clone())
+                    .filter(|c| !c.is_dead())
+                    .map(|c| c.position_us())
+                    .unwrap_or(0)
+                    .max(0);
+                let audio_ended = AUDIO_DECODER
+                    .lock()
+                    .ok()
+                    .and_then(|c| c.as_ref().map(|d| d.has_ended()))
+                    .unwrap_or(false);
+                let near_end = duration_us > 0
+                    && audio_pos >= duration_us.saturating_sub(1_200_000)
+                    && audio_ended;
+                (audio_pos, audio_ended || near_end, 0u64, false)
+            } else {
+                match CURRENT.lock() {
+                    Ok(cur) => cur.as_ref().map(|d| {
+                        (
+                            d.controls.last_pts_us(),
+                            d.controls.has_ended(),
+                            d.controls.seek_serial(),
+                            d.controls.is_paused(),
+                        )
+                    }),
+                    Err(_) => None,
+                }.unwrap_or((0, false, 0, false))
             };
-            let Some((pts, ended, seek_gen, _v_paused)) = snap else {
-                std::thread::sleep(std::time::Duration::from_millis(250));
-                continue;
-            };
+
+            // 每 2s 给下拉控制栏同步一次播放进度与播放态（进度条拖动与「播放/暂停」图标都靠它）
+            media_sync_tick += 1;
+            if media_sync_tick >= 10 {
+                media_sync_tick = 0;
+                let cur_p = AUDIO_CLOCK
+                    .lock()
+                    .ok()
+                    .and_then(|g| g.clone())
+                    .filter(|c| !c.is_dead())
+                    .map(|c| c.position_us())
+                    .unwrap_or(pts)
+                    .max(0);
+                let is_playing = !AUDIO_CLOCK
+                    .lock()
+                    .ok()
+                    .and_then(|g| g.clone())
+                    .map(|c| c.is_paused() || c.is_dead())
+                    .unwrap_or(true);
+                crate::media_session::sync_progress(cur_p, is_playing);
+            }
 
             // seek 后给解码器 600ms 落点稳定时间，期间不拿过渡帧覆盖用户刚拖到的位置
             if seek_gen != last_seek_gen {
@@ -3429,6 +3529,18 @@ pub fn toggle_play(window: slint::Weak<AppWindow>) {
     let has_decoder = CURRENT.lock().map(|c| c.is_some()).unwrap_or(false);
 
     if !has_decoder {
+        // 后台纯音频播放中（或后台已暂停）：CURRENT 为空但音频时钟仍活着，
+        // 此时绝不能走 start_pending 去重新起播，直接切音频暂停状态即可。
+        let clk_alive = AUDIO_CLOCK
+            .lock()
+            .ok()
+            .and_then(|g| g.clone())
+            .map(|c| !c.is_dead())
+            .unwrap_or(false);
+        if clk_alive {
+            media_toggle_play();
+            return;
+        }
         let cur_bvid = current_bvid();
         // 如果已播完导致 CURRENT 仍保留旧解码器？上面 has_decoder 已覆盖。
         // 如果是播完暂停且解码器已移除，重播当前 bvid
@@ -3495,6 +3607,202 @@ pub fn toggle_play(window: slint::Weak<AppWindow>) {
         }
         None => crate::mxprobe::log_public("[Play] 解码器已消失，忽略"),
     }
+}
+
+pub fn duration_us_current() -> i64 {
+    DURATION_US.load(Ordering::SeqCst)
+}
+
+pub fn position_us_current() -> i64 {
+    AUDIO_CLOCK
+        .lock()
+        .ok()
+        .and_then(|g| g.clone())
+        .map(|c| c.position_us())
+        .filter(|p| *p >= 0)
+        .unwrap_or_else(|| LAST_KNOWN_VIDEO_PTS_US.load(Ordering::SeqCst).max(0))
+}
+
+/// 当前暂停状态；None 表示没有存活播放会话。
+pub fn is_currently_paused() -> Option<bool> {
+    AUDIO_CLOCK
+        .lock()
+        .ok()
+        .and_then(|g| g.clone())
+        .filter(|c| !c.is_dead())
+        .map(|c| c.is_paused())
+}
+
+/// 媒体卡片「播放/暂停」：无论前台有无视频解码器，统一围绕音频时钟翻转暂停状态。
+pub fn media_toggle_play() {
+    let clk_opt = AUDIO_CLOCK.lock().ok().and_then(|g| g.clone()).filter(|c| !c.is_dead());
+    let Some(clk) = clk_opt else {
+        crate::mxprobe::log_public("[Media] 当前无存活播放会话，忽略播放/暂停");
+        return;
+    };
+
+    // 音频已读到 EOS 时，点播放表示从头重播当前视频
+    let audio_ended = AUDIO_DECODER
+        .lock()
+        .ok()
+        .and_then(|c| c.as_ref().map(|d| d.has_ended()))
+        .unwrap_or(false);
+    if audio_ended && clk.is_paused() {
+        if let Some(w) = crate::login::global_window() {
+            let bvid = current_bvid();
+            if !bvid.is_empty() {
+                crate::mxprobe::log_public("[Media] 媒体键重播当前视频");
+                replay_current_in_place(w, bvid);
+            }
+        }
+        return;
+    }
+
+    let target_paused = !clk.is_paused();
+    apply_pause_state(target_paused);
+    crate::media_session::publish_now(clk.position_us(), !target_paused);
+}
+
+/// 来电/被其他音频焦点抢占时仅暂停（不恢复）。
+pub fn media_pause_only() {
+    if is_currently_paused() == Some(false) {
+        apply_pause_state(true);
+        crate::media_session::publish_now(position_us_current(), false);
+    }
+}
+
+/// 媒体会话 `onPlay` / 恢复指令：仅在当前暂停时恢复播放。
+pub fn media_play_only() {
+    match is_currently_paused() {
+        Some(true) => {
+            let dur = DURATION_US.load(Ordering::SeqCst);
+            let pos = position_us_current();
+            if dur > 0 && pos >= dur.saturating_sub(800_000) {
+                if let Some(w) = crate::login::global_window() {
+                    let bvid = current_bvid();
+                    if !bvid.is_empty() {
+                        replay_current_in_place(w, bvid);
+                        return;
+                    }
+                }
+            }
+            apply_pause_state(false);
+            crate::media_session::publish_now(pos, true);
+        }
+        Some(false) => {}
+        None => {
+            // 没有存活时钟时兜底尝试重新起播
+            if let Some(w) = crate::login::global_window() {
+                let bvid = current_bvid();
+                if !bvid.is_empty() {
+                    replay_current_in_place(w, bvid);
+                }
+            }
+        }
+    }
+}
+
+fn apply_pause_state(target_paused: bool) {
+    if let Ok(cur) = CURRENT.lock() {
+        if let Some(dec) = cur.as_ref() {
+            dec.controls.set_paused(target_paused);
+        }
+    }
+    if let Some(ref c) = AUDIO_CLOCK.lock().ok().and_then(|g| g.clone()) {
+        if !target_paused {
+            if IN_BACKGROUND.load(Ordering::SeqCst) || CURRENT.lock().map(|c| c.is_none()).unwrap_or(false) {
+                c.set_video_master(false);
+                c.set_fg_catchup(false);
+            } else {
+                c.set_fg_catchup(false);
+                c.set_video_master(true);
+            }
+        }
+        c.set_paused(target_paused);
+    }
+    crate::mxprobe::log_public(if target_paused { "[Play] 已暂停" } else { "[Play] 继续播放" });
+    if let Some(w) = crate::login::global_window() {
+        let _ = w.upgrade_in_event_loop(move |ui| {
+            ui.set_play_paused(target_paused);
+        });
+    }
+}
+
+/// 媒体卡片「下一集」：优先取相关推荐中未播过的下一个，避免两视频相互推荐死循环。
+pub fn media_skip_next() {
+    let Some(w) = crate::login::global_window() else { return };
+    let cur = current_bvid();
+    if let Some(nb) = pick_adjacent_bvid(&cur, false) {
+        crate::mxprobe::log_public(&format!("[Media] 下一集 -> {nb}"));
+        play(w, nb, true);
+        return;
+    }
+    // 相关推荐尚未加载好时，后台线程拉推荐流兜底（严禁在 Service 主线程做同步网络请求）
+    crate::mxprobe::log_public("[Media] 下一集：相关推荐为空，后台拉推荐兜底");
+    let session = PLAY_SESSION.load(Ordering::SeqCst);
+    std::thread::spawn(move || {
+        if let Some(nb) = fetch_fallback_next_bvid(session, Some(&cur)) {
+            if let Some(w2) = crate::login::global_window() {
+                crate::mxprobe::log_public(&format!("[Media] 下一集兜底候选 -> {nb}"));
+                play(w2, nb, true);
+            }
+        }
+    });
+}
+
+/// 媒体卡片「上一集」：优先取本次播放历史中的上一条；没有历史则取相关推荐末尾一条。
+pub fn media_skip_prev() {
+    let Some(w) = crate::login::global_window() else { return };
+    let cur = current_bvid();
+    let target = pick_adjacent_bvid(&cur, true).or_else(|| {
+        CURRENT_RELATED
+            .lock()
+            .ok()
+            .and_then(|list| list.iter().rev().find(|r| !r.bvid.is_empty() && r.bvid != cur).map(|r| r.bvid.clone()))
+    });
+    if let Some(pb) = target {
+        crate::mxprobe::log_public(&format!("[Media] 上一集 -> {pb}"));
+        play(w, pb, true);
+        crate::media_session::publish_now(0, true);
+    } else {
+        // 无上一集可退：回到本集片头
+        crate::media_session::seek_to_start_hint();
+        seek_to_ms(0);
+    }
+}
+
+fn pick_adjacent_bvid(cur: &str, prev: bool) -> Option<String> {
+    if prev {
+        let history = PLAYED_HISTORY.lock().ok().map(|h| h.clone()).unwrap_or_default();
+        if let Some(idx) = history.iter().rposition(|b| b == cur) {
+            if idx > 0 {
+                return Some(history[idx - 1].clone());
+            }
+        }
+        return None;
+    }
+    let list = CURRENT_RELATED.lock().ok().map(|l| l.clone()).unwrap_or_default();
+    let history = PLAYED_HISTORY.lock().ok().map(|h| h.clone()).unwrap_or_default();
+    list.iter()
+        .find(|r| !r.bvid.is_empty() && r.bvid != cur && !history.contains(&r.bvid))
+        .or_else(|| list.iter().find(|r| !r.bvid.is_empty() && r.bvid != cur))
+        .map(|r| r.bvid.clone())
+}
+
+/// 媒体卡片按毫秒拖动进度（下拉控制栏的进度条回调给的就是毫秒绝对位置）。
+pub fn seek_to_ms(ms: i64) {
+    let dur = DURATION_US.load(Ordering::SeqCst);
+    if dur <= 0 || ms < 0 {
+        return;
+    }
+    seek_to((ms as f64 * 1000.0 / dur as f64).clamp(0.0, 1.0) as f32);
+    crate::media_session::publish_now(ms * 1000, !is_currently_paused().unwrap_or(true));
+}
+
+/// 媒体卡片关闭（叉掉卡片）：停掉播放并撤下通知，若 App 在后台保持后台状态。
+pub fn media_close() {
+    crate::mxprobe::log_public("[Media] 用户关闭媒体播放卡片");
+    stop_play();
 }
 
 /// 听视频：关掉画面只放声音。
