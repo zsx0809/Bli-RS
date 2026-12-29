@@ -63,6 +63,8 @@ public class BliMediaService extends Service {
     private String mArtist = "bilibili";
     private long mDurationMs = 0L;
     private long mPosMs = 0L;
+    private long mLastSeekPos = -1L;
+    private long mLastSeekAtMs = 0L;
     private byte[] mArtJpeg = null;
     private Bitmap mArtBitmap = null;
 
@@ -92,11 +94,25 @@ public class BliMediaService extends Service {
         mSession = new MediaSession(this, "BliMediaSession");
         mSession.setFlags(MediaSession.FLAG_HANDLES_MEDIA_BUTTONS | MediaSession.FLAG_HANDLES_TRANSPORT_CONTROLS);
         mSession.setCallback(new MediaSession.Callback() {
-            @Override public void onPlay() { dispatchToggle(false); }
-            @Override public void onPause() { dispatchToggle(false); }
+            @Override public void onPlay() {
+                mPlaying = true;
+                publishForegroundNow();
+                postCommand(ACTION_PLAY_ONLY, 0L);
+            }
+            @Override public void onPause() {
+                mPlaying = false;
+                publishForegroundNow();
+                postCommand(ACTION_PAUSE_ONLY, 0L);
+            }
             @Override public void onSkipToNext() { postCommand(ACTION_NEXT, 0L); }
             @Override public void onSkipToPrevious() { postCommand(ACTION_PREV, 0L); }
             @Override public void onSeekTo(long pos) {
+                long now = android.os.SystemClock.elapsedRealtime();
+                if (pos == mLastSeekPos && now - mLastSeekAtMs < 150L) {
+                    return;
+                }
+                mLastSeekPos = pos;
+                mLastSeekAtMs = now;
                 mPosMs = Math.max(0L, pos);
                 publishForegroundNow();
                 postCommand(ACTION_SEEK_TO, pos);
