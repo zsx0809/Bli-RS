@@ -18,7 +18,7 @@ name = "bli-rs"
 path = "src/main.rs"
 
 [dependencies]
-slint = { version = "1.9", default-features = false, features = ["std", "compat-1-2", "backend-android-activity-06", "renderer-femtovg"] }
+slint = { version = "1.9", default-features = false, features = ["std", "compat-1-2", "backend-android-activity-06", "renderer-femtovg", "unstable-fontique-011"] }
 tokio = { version = "1.38", features = ["rt-multi-thread", "macros", "time", "sync"] }
 log = "0.4"
 # 扫码登录：把 B 站给的 URL 本地画成二维码位图。

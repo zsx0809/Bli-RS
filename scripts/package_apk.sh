@@ -69,6 +69,11 @@ libcxx_path = '$LIBCXX_SO'
 with zipfile.ZipFile(apk_path, 'a', compression=zipfile.ZIP_STORED) as z:
     z.write(so_path, 'lib/arm64-v8a/libbli_rs.so')
     z.write(libcxx_path, 'lib/arm64-v8a/libc++_shared.so')
+dex_path = '$PROJECT_ROOT/android/dex/classes.dex'
+if __import__('os').path.exists(dex_path):
+    with zipfile.ZipFile(apk_path, 'a', compression=zipfile.ZIP_STORED) as z:
+        z.write(dex_path, 'classes.dex')
+    print('    已注入预编译 classes.dex（BliBackBridge 返回手势接管）')
 "
 
 echo "==> [4/5] 执行 4 字节与 4KB 页面内存对齐 (zipalign)..."

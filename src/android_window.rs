@@ -464,99 +464,76 @@ mod imp {
         .unwrap_or(false)
     }
 
-    /// 设置排除区：左右两侧各 width_dp 宽、全高的竖带（同时拦截左右边缘侧滑返回给 App）
-    pub fn set_exclusion(width_dp: i32, enable: bool) -> bool {
-        with_env(|env, activity| {
-            let Ok(window) = env
-                .call_method(activity, "getWindow", "()Landroid/view/Window;", &[])
-                .and_then(|v| v.l())
-            else {
-                return false;
-            };
-            let Ok(decor) = env
-                .call_method(&window, "getDecorView", "()Landroid/view/View;", &[])
-                .and_then(|v| v.l())
-            else {
-                return false;
-            };
-
-            let Ok(list_cls) = env.find_class("java/util/ArrayList") else { return false };
-            let Ok(list) = env.new_object(&list_cls, "()V", &[]) else { return false };
-
-            if enable {
-                let Ok(metrics) = env
-                    .call_method(activity, "getResources", "()Landroid/content/res/Resources;", &[])
-                    .and_then(|v| v.l())
-                else {
-                    return false;
-                };
-                let Ok(dm) = env
-                    .call_method(&metrics, "getDisplayMetrics", "()Landroid/util/DisplayMetrics;", &[])
-                    .and_then(|v| v.l())
-                else {
-                    return false;
-                };
-                let Ok(density) = env
-                    .get_field(&dm, "density", "F")
-                    .and_then(|v| v.f())
-                else {
-                    return false;
-                };
-                let Ok(width) = env.get_field(&dm, "widthPixels", "I").and_then(|v| v.i()) else {
-                    return false;
-                };
-                let Ok(height) = env.get_field(&dm, "heightPixels", "I").and_then(|v| v.i()) else {
-                    return false;
-                };
-
-                let w = (width_dp as f32 * density) as i32;
-                let Ok(rect_cls) = env.find_class("android/graphics/Rect") else { return false };
-
-                // 左边缘排除区
-                if let Ok(rect_left) = env.new_object(
-                    &rect_cls,
-                    "(IIII)V",
-                    &[
-                        JValue::Int(0),
-                        JValue::Int(0),
-                        JValue::Int(w),
-                        JValue::Int(height),
-                    ],
-                ) {
-                    let _ = env.call_method(
-                        &list,
-                        "add",
-                        "(Ljava/lang/Object;)Z",
-                        &[JValue::Object(&rect_left)],
-                    );
-                }
-
-                // 右边缘排除区
-                let right_start = (width - w).max(0);
-                if let Ok(rect_right) = env.new_object(
-                    &rect_cls,
-                    "(IIII)V",
-                    &[
-                        JValue::Int(right_start),
-                        JValue::Int(0),
-                        JValue::Int(width),
-                        JValue::Int(height),
-                    ],
-                ) {
-                    let _ = env.call_method(
-                        &list,
-                        "add",
-                        "(Ljava/lang/Object;)Z",
-                        &[JValue::Object(&rect_right)],
-                    );
-                }
+    /// 通过 activity.getClassLoader() 加载 APK 内 classes.dex 中的 BliBackBridge
+    fn find_bridge_class(env: &mut jni::JNIEnv) -> Option<jni::objects::JObject<'static>> {
+        // 直接找 activity 实例的 classLoader（PathClassLoader，能加载 base.apk 里的 classes.dex）
+        let activity = activity_object()?;
+        let Ok(loader) = env
+            .call_method(&activity, "getClassLoader", "()Ljava/lang/ClassLoader;", &[])
+            .and_then(|v| v.l())
+        else {
+            return None;
+        };
+        let Ok(name) = env.new_string("com.bli.rs.BliBackBridge") else { return None };
+        let Ok(jcls) = env
+            .call_method(
+                &loader,
+                "loadClass",
+                "(Ljava/lang/String;)Ljava/lang/Class;",
+                &[JValue::Object(&name.into())],
+            )
+            .and_then(|v| v.l())
+        else {
+            if env.exception_check().unwrap_or(false) {
+                let _ = env.exception_describe();
+                let _ = env.exception_clear();
             }
+            return None;
+        };
+        // SAFETY: GlobalRef 常驻进程保活（静态类只需缓存一次），取 raw 引用并释放 guard
+        let g = env.new_global_ref(jcls).ok()?;
+        Some(unsafe { jni::objects::JObject::from_raw(g.as_raw()) })
+    }
 
-            let r = env.call_method(
-                &decor,
-                "setSystemGestureExclusionRects",
-                "(Ljava/util/List;)V",
-                &[JValue::Object(&list)],
+    /// 注册 App 自己的 OnBackInvokedCallback（PRIORITY_DEFAULT，主线程多次重排确保在栈顶）
+    pub fn register_back_bridge() -> bool {
+        with_env(|env, activity| {
+            let Some(cls) = find_bridge_class(env) else {
+                crate::mxprobe::log_public("[Back] 找不到 BliBackBridge 类（classes.dex 未打进 APK？）");
+                return false;
+            };
+            let jclass = unsafe { jni::objects::JClass::from_raw(cls.as_raw()) };
+            let r = env.call_static_method(
+                jclass,
+                "registerBack",
+                "(Landroid/app/Activity;)V",
+                &[JValue::Object(activity)],
+            );
+            if env.exception_check().unwrap_or(false) {
+                let _ = env.exception_describe();
+                let _ = env.exception_clear();
+            }
+            r.is_ok()
+        })
+        .unwrap_or(false)
+    }
+
+    /// 设置排除区：左右两侧各 width_dp 宽、全高的竖带（交给 Java 主线程执行）
+    pub fn set_exclusion(width_dp: i32, enable: bool) -> bool {
+        let act = activity_object();
+        let Some(activity) = act else { return false };
+        with_env(|env, _| {
+            let Some(cls) = find_bridge_class(env) else { return false };
+            let jclass = unsafe { jni::objects::JClass::from_raw(cls.as_raw()) };
+            let r = env.call_static_method(
+                jclass,
+                "setExclusion",
+                "(Landroid/app/Activity;IZ)V",
+                &[
+                    JValue::Object(&activity),
+                    JValue::Int(width_dp),
+                    JValue::Bool(if enable { 1 } else { 0 }),
+                ],
             );
             if env.exception_check().unwrap_or(false) {
                 let _ = env.exception_describe();
@@ -606,7 +583,7 @@ mod imp {
 }
 
 #[cfg(target_os = "android")]
-pub use imp::{activity_object, android_app, cache_dir, display_density, fetch_monet, files_dir, ime_height_px, init, is_dark, java_vm, set_android_app, set_exclusion, set_translucent_window, status_bar_height_px};
+pub use imp::{activity_object, android_app, cache_dir, display_density, fetch_monet, files_dir, ime_height_px, init, is_dark, java_vm, register_back_bridge, set_android_app, set_exclusion, set_translucent_window, status_bar_height_px};
 
 /// 非 Android 平台（桌面调试）为空实现
 #[cfg(not(target_os = "android"))]
@@ -626,6 +603,11 @@ pub fn files_dir() -> Option<String> {
 
 #[cfg(not(target_os = "android"))]
 pub fn set_exclusion(_width_dp: i32, _enable: bool) -> bool {
+    false
+}
+
+#[cfg(not(target_os = "android"))]
+pub fn register_back_bridge() -> bool {
     false
 }
 

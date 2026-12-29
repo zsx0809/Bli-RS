@@ -240,6 +240,34 @@ export component AppWindow inherits Window {
         root.leave_detail();
     }
 
+    /// 统一的 App 内返回入口（系统返回键/侧滑返回回调、Java 桥接层都走这里）：
+    /// 返回 true = App 内已消费；返回 false = 首页且无弹层，交系统默认退出。
+    public function handle_system_back() -> bool {
+        if (root.drawer_open) {
+            if (root.show_login) {
+                root.show_login = false;
+                root.cancel_login();
+            }
+            root.drawer_open = false;
+            root.drawer_changed();
+            return true;
+        }
+        if (root.app_mode == 1) {
+            root.detail_back();
+            return true;
+        }
+        if (root.app_mode == 2) {
+            if (root.search_input_focused) {
+                root.search_unfocus_tick = root.search_unfocus_tick + 1;
+            } else {
+                root.app_mode = 0;
+                root.exit_search_view();
+            }
+            return true;
+        }
+        return false;
+    }
+
     // 0 = 推荐主页, 1 = 视频详情播放页, 2 = 搜索页
     in-out property <int> app_mode: 0;
     /// 详情页关闭后回到哪个页面（0 = 首页推荐，2 = 搜索页保留搜索结果）

@@ -150,6 +150,79 @@ pub fn create_app() -> Result<AppWindow, slint::PlatformError> {
     AppWindow::new()
 }
 
+/// 修正 Slint/fontique 在 Android 上的中文字体回退：
+///
+/// fontique 的 Android 后端解析 /system/etc/fonts.xml 时忽略 `index="2"`，把 `zh-Hans` 的
+/// `postScriptName="NotoSansCJKJP-Regular"` 解析到了 ttc index 0 的日文字体（JP），
+/// 导致简体中文字形变成日文写法（骨/直/关/汉等字异常），且粗体因字体不匹配失效。
+/// 这里把 SansSerif / SystemUi 排在第一位换成 `Noto Sans CJK SC`（思源黑体简中，ttc index=2，
+/// 自带 wght 400~900 可变字重），并把所有汉字/中文 locale 的 fallback 显式指向 SC。
+#[cfg(target_os = "android")]
+pub fn configure_cjk_font() {
+    use slint::fontique_011::fontique;
+    let mut col = slint::fontique_011::shared_collection();
+    let sc_id = col.family_id("Noto Sans CJK SC");
+    let Some(sc) = sc_id else {
+        crate::mxprobe::log_public("[Font] 未找到 Noto Sans CJK SC 家族，保留默认字体");
+        return;
+    };
+
+    let old_sans: Vec<_> = col.generic_families(fontique::GenericFamily::SansSerif).collect();
+    // 把 SC 放到 SansSerif / SystemUi 最前面：中文直接用 SC，拉丁字形 SC 自带且风格统一、支持 400~900 真实字重
+    let mut sans_list = vec![sc];
+    for id in old_sans {
+        if id != sc && !sans_list.contains(&id) {
+            sans_list.push(id);
+        }
+    }
+    col.set_generic_families(fontique::GenericFamily::SansSerif, sans_list.clone().into_iter());
+    col.set_generic_families(fontique::GenericFamily::SystemUi, sans_list.into_iter());
+
+    // 覆盖汉字 script fallback（Hani / Hans）与常见中文 locale fallback，防止落回 JP
+    let hans_script = fontique::Script::from_bytes(*b"Hans");
+    for script in [fontique::Script::from_bytes(*b"Hani"), hans_script] {
+        col.set_fallbacks(fontique::FallbackKey::new(script, None), std::iter::once(sc));
+    }
+    for loc in ["zh", "zh-Hans", "zh-CN", "zh-Hans-CN", "zh-SG"] {
+        if let Ok(lang) = fontique::Language::parse(loc) {
+            col.set_fallbacks(fontique::FallbackKey::new(hans_script, Some(&lang)), std::iter::once(sc));
+        }
+    }
+    crate::mxprobe::log_public("[Font] 已切换简体中文字体为 Noto Sans CJK SC（含 400~900 可变字重）");
+}
+
+/// Java 侧 `com.bli.rs.BliBackBridge.nativeOnBack(Activity)` 回调：执行 App 内返回。
+/// 返回 true 表示 App 已消费；false 交给 Java 执行默认退出（moveTaskToBack）。
+#[cfg(target_os = "android")]
+#[no_mangle]
+pub extern "system" fn Java_com_bli_rs_BliBackBridge_nativeOnBack(
+    _env: jni::JNIEnv,
+    _class: jni::objects::JClass,
+    _activity: jni::objects::JObject,
+) -> jni::sys::jboolean {
+    let Some(weak) = login::global_window() else {
+        return jni::sys::JNI_FALSE;
+    };
+    let (tx, rx) = std::sync::mpsc::channel::<bool>();
+    let weak2 = weak.clone();
+    let sent = slint::invoke_from_event_loop(move || {
+        let res = if let Some(w) = weak2.upgrade() {
+            w.invoke_handle_system_back()
+        } else {
+            false
+        };
+        let _ = tx.send(res);
+    })
+    .is_ok();
+    if !sent {
+        return jni::sys::JNI_FALSE;
+    }
+    match rx.recv_timeout(std::time::Duration::from_millis(800)) {
+        Ok(true) => jni::sys::JNI_TRUE,
+        _ => jni::sys::JNI_FALSE,
+    }
+}
+
 /// 应用完整色板：明暗双套 + Monet 覆盖
 ///
 /// Slint 的 global（Theme）无法从 Rust 侧按名字访问 ——
@@ -381,6 +454,9 @@ fn android_main(app: slint::android::AndroidApp) {
     // 需要借它的 run_on_java_main_thread。
     android_window::set_android_app(app.clone());
 
+    // 在创建窗口前配好简中字体（shared_collection 共享底层存储，立即生效）
+    configure_cjk_font();
+
     let main_window = create_app().unwrap();
 
     // Monet 动态取色：从系统 tonal palette 拉取壁纸派生色并灌进 Theme
@@ -392,8 +468,11 @@ fn android_main(app: slint::android::AndroidApp) {
     let sb_dp = if density > 0.0 { (sb_px as f32 / density).max(24.0) } else { 24.0 };
     main_window.set_status_bar_height(sb_dp);
 
-    // 左右双边缘排除出系统手势区（单侧 40dp），保证详情页左右侧滑返回完全由 App 接管，杜绝被系统杀进程
-    android_window::set_exclusion(40, true);
+    // 左右双边缘排除出系统手势区（单侧 36dp）：注意系统硬性限制排除区只覆盖最外侧 24dp 内的底部 200dp，
+    // 其余区域仍会触发系统返回——因此同时必须靠 BliBackBridge 的 OnBackInvokedCallback 接住返回，杜绝退回桌面。
+    android_window::set_exclusion(36, true);
+    let back_ok = android_window::register_back_bridge();
+    crate::mxprobe::log_public(&format!("[Back] 初始注册返回回调桥接: {back_ok}"));
 
     // 抽屉状态变化时不需要动排除区 —— 抽屉的关闭有显式按钮与遮罩点击。
     // 这里保留回调只是为了让 UI 侧的 drawer_changed 有落点（便于以后加动画/埋点）。

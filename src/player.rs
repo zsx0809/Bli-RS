@@ -268,6 +268,15 @@ pub fn on_lifecycle(kind: &str) {
     } else if to_foreground {
         let was_bg = IN_BACKGROUND.swap(false, Ordering::SeqCst);
         crate::mxprobe::log_public(&format!("[Lifecycle] {kind} 回到前台 (was_bg={was_bg})"));
+        if kind == "Resume" || kind == "Start" {
+            // 回前台时加固一次返回回调（防止 Surface 重建/decor 切换后栈顶被系统默认回调覆盖）
+            std::thread::spawn(|| {
+                let ok = crate::android_window::register_back_bridge();
+                if !ok {
+                    crate::mxprobe::log_public("[Back] 回前台重注册返回回调未成功");
+                }
+            });
+        }
 
         let has_clock = AUDIO_CLOCK
             .lock()
