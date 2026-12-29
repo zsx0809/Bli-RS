@@ -464,18 +464,36 @@ mod imp {
         .unwrap_or(false)
     }
 
-    /// 通过 activity.getClassLoader() 加载 APK 内 classes.dex 中的 BliBackBridge
-    fn find_bridge_class(env: &mut jni::JNIEnv) -> Option<jni::objects::JObject<'static>> {
-        // 直接找 activity 实例的 classLoader（PathClassLoader，能加载 base.apk 里的 classes.dex）
+    /// 加载 APK 内 classes.dex 中的 BliBackBridge，并用静态 GlobalRef 常驻缓存
+    fn find_bridge_class(env: &mut jni::JNIEnv) -> Option<jni::objects::JClass<'static>> {
+        static BRIDGE_CLS: std::sync::OnceLock<jni::objects::GlobalRef> = std::sync::OnceLock::new();
+        if let Some(g) = BRIDGE_CLS.get() {
+            // SAFETY: GlobalRef 常驻不释放，指向同一个 Class 对象
+            return Some(unsafe { jni::objects::JClass::from_raw(g.as_raw()) });
+        }
+
+        // 优先直接 find_class（hasCode=true 时 PathClassLoader 已挂载 base.apk 的 classes.dex）
+        if let Ok(jcls) = env.find_class("com/bli/rs/BliBackBridge") {
+            let g = env.new_global_ref(jcls).ok()?;
+            let raw = g.as_raw();
+            let _ = BRIDGE_CLS.set(g);
+            return Some(unsafe { jni::objects::JClass::from_raw(raw) });
+        }
+        if env.exception_check().unwrap_or(false) {
+            let _ = env.exception_clear();
+        }
+
+        // 兜底：显式用 Activity 的 classLoader.loadClass
         let activity = activity_object()?;
-        let Ok(loader) = env
+        let loader = env
             .call_method(&activity, "getClassLoader", "()Ljava/lang/ClassLoader;", &[])
             .and_then(|v| v.l())
-        else {
+            .ok()?;
+        if loader.is_null() {
             return None;
-        };
-        let Ok(name) = env.new_string("com.bli.rs.BliBackBridge") else { return None };
-        let Ok(jcls) = env
+        }
+        let name = env.new_string("com.bli.rs.BliBackBridge").ok()?;
+        let jcls = env
             .call_method(
                 &loader,
                 "loadClass",
@@ -483,16 +501,18 @@ mod imp {
                 &[JValue::Object(&name.into())],
             )
             .and_then(|v| v.l())
-        else {
+            .ok()?;
+        if jcls.is_null() || env.exception_check().unwrap_or(false) {
             if env.exception_check().unwrap_or(false) {
                 let _ = env.exception_describe();
                 let _ = env.exception_clear();
             }
             return None;
-        };
-        // SAFETY: GlobalRef 常驻进程保活（静态类只需缓存一次），取 raw 引用并释放 guard
+        }
         let g = env.new_global_ref(jcls).ok()?;
-        Some(unsafe { jni::objects::JObject::from_raw(g.as_raw()) })
+        let raw = g.as_raw();
+        let _ = BRIDGE_CLS.set(g);
+        Some(unsafe { jni::objects::JClass::from_raw(raw) })
     }
 
     /// 注册 App 自己的 OnBackInvokedCallback（PRIORITY_DEFAULT，主线程多次重排确保在栈顶）
@@ -502,9 +522,8 @@ mod imp {
                 crate::mxprobe::log_public("[Back] 找不到 BliBackBridge 类（classes.dex 未打进 APK？）");
                 return false;
             };
-            let jclass = unsafe { jni::objects::JClass::from_raw(cls.as_raw()) };
             let r = env.call_static_method(
-                jclass,
+                cls,
                 "registerBack",
                 "(Landroid/app/Activity;)V",
                 &[JValue::Object(activity)],
@@ -524,9 +543,8 @@ mod imp {
         let Some(activity) = act else { return false };
         with_env(|env, _| {
             let Some(cls) = find_bridge_class(env) else { return false };
-            let jclass = unsafe { jni::objects::JClass::from_raw(cls.as_raw()) };
             let r = env.call_static_method(
-                jclass,
+                cls,
                 "setExclusion",
                 "(Landroid/app/Activity;IZ)V",
                 &[
