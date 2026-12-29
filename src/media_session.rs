@@ -96,7 +96,7 @@ fn push_to_java(
                 Err(_) => jni::objects::JObject::null(),
             }
         }
-        None => jni::objects::JObject::null(),
+        _ => jni::objects::JObject::null(),
     };
 
     let r = env.call_static_method(
@@ -195,7 +195,7 @@ pub fn set_metadata(bvid: String, title: String, author: String, pic: String) {
         let jpeg_bytes = fetch_jpeg_from_thumb(&url);
         if let Some(bytes) = jpeg_bytes {
             if let Ok(mut c) = ART_CACHE.lock() {
-                *c = (bvid_for_art, bytes);
+                *c = (bvid_for_art.clone(), bytes);
             }
             // 确认仍是当前视频再推，避免慢图覆盖新视频封面
             let still_current = META

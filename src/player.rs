@@ -998,7 +998,7 @@ pub fn play(window: slint::Weak<AppWindow>, bvid: String, auto_play: bool) {
                 };
 
                 let w_detail = w_clone.clone();
-                let meta_tuple = (raw.title.clone(), raw.author.clone(), pic_url.clone());
+                let meta_tuple = (raw.title.clone(), raw.author.clone(), pic.clone());
                 if let Ok(mut g) = LAST_META_INFO.lock() {
                     *g = Some(meta_tuple.clone());
                 }
