@@ -2512,11 +2512,7 @@ fn fetch_fallback_next_bvid(session: u64, cur_bvid: Option<&str>) -> Option<Stri
             return None;
         }
         if let Some(client) = crate::client() {
-            let now_ms = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_millis() as u64)
-                .unwrap_or(1);
-            if let Ok(page) = crate::block_on(client.recommend_feed_app(now_ms, true)) {
+            if let Ok(page) = crate::block_on(client.recommend_feed(attempt as u32, 20)) {
                 let history = PLAYED_HISTORY.lock().ok().map(|g| g.clone()).unwrap_or_default();
                 for v in page.items {
                     if v.bvid != cur_bvid.unwrap_or("") && !history.contains(&v.bvid) {

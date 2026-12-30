@@ -112,20 +112,15 @@ impl BiliClient {
         })
     }
 
-    /// 拉取首页推荐（**App 端**，真正的个性化推荐）。
+    /// 拉取首页推荐（**App 端**接口）。
     ///
-    /// 真机对照实测（带朋友账号 Cookie 直接请求）结论：
-    ///   · Web 端 `/wbi/index/top/feed/rcmd` 当前对该账号返回的是 `track_id` 全空的
-    ///     公共兜底热门池（平均播放几十万~上百万，几批视频反复洗牌重发）。
-    ///   · App 端 `/x/v2/feed/index` 拿到真个性化流（贴合观看历史、播放量自然分布），
-    ///     但必须同时满足两个条件，缺一不可：
-    ///     1. **带登录 Cookie（SESSDATA）**：只传 `x-bili-mid` 而不带 Cookie，
-    ///        服务端不认账号画像，会退化成泛化流（英语听力/字幕组片段那批）。
-    ///     2. **`idx` 是毫秒级时间戳游标**（`now_ms`），不是页码 0,1,2！
-    ///        传 0,1,2 等于 1970 年的时间戳，除首次外全部落入兜底热池。
+    /// ⚠ 首页现在**不用**这个接口（见 `feed.rs`：走 Web 端 `recommend_feed`）。
+    /// 实测（同一账号 cookie + 同一 buvid，两种 idx 都试过）App 端无论传
+    /// 页码 0,1,2 还是毫秒时间戳，返回的都是英语听力/字幕组/网课那批泛化流；
+    /// 同一时刻 Web 端返回的是跟着账号历史走的 AI 娘、大肥鱼、AI 整活内容，
+    /// 且 20/20 条 `track_id` 非空（个性化标记齐全）。
     ///
-    /// `pull = true` 用于下拉刷新/首屏，`pull = false` 用于加载更多；
-    /// 只要 `idx` 每次取当前毫秒时间戳（保证递增），两种模式实测都零重复。
+    /// 所以这里保留原样只作备用，不要拿它替换首页。
     pub async fn recommend_feed_app(&self, idx: u64, pull: bool) -> Result<RecommendPage> {
         let mut params = BTreeMap::new();
         params.insert("build".to_string(), "8430300".to_string());
