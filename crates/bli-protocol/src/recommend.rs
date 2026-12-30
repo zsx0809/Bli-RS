@@ -114,13 +114,19 @@ impl BiliClient {
 
     /// 拉取首页推荐（**App 端**，真正的个性化推荐）。
     ///
-    /// 与 `recommend_feed`（Web 端）的关键差别：
-    ///   · Web 端在无画像时返回通用热榜，翻页高度重复
-    ///   · App 端走推荐引擎，`idx` 每推进一次就是一批全新内容
+    /// 真机对照实测（带朋友账号 Cookie 直接请求）结论：
+    ///   · Web 端 `/wbi/index/top/feed/rcmd` 当前对该账号返回的是 `track_id` 全空的
+    ///     公共兜底热门池（平均播放几十万~上百万，几批视频反复洗牌重发）。
+    ///   · App 端 `/x/v2/feed/index` 拿到真个性化流（贴合观看历史、播放量自然分布），
+    ///     但必须同时满足两个条件，缺一不可：
+    ///     1. **带登录 Cookie（SESSDATA）**：只传 `x-bili-mid` 而不带 Cookie，
+    ///        服务端不认账号画像，会退化成泛化流（英语听力/字幕组片段那批）。
+    ///     2. **`idx` 是毫秒级时间戳游标**（`now_ms`），不是页码 0,1,2！
+    ///        传 0,1,2 等于 1970 年的时间戳，除首次外全部落入兜底热池。
     ///
-    /// 参数照抄 PiliPlus `VideoHttp.rcmdVideoListApp`，一个都不改：
-    /// 这些值共同决定服务端走哪条推荐链路，改任何一项都可能退回热榜。
-    pub async fn recommend_feed_app(&self, idx: u32) -> Result<RecommendPage> {
+    /// `pull = true` 用于下拉刷新/首屏，`pull = false` 用于加载更多；
+    /// 只要 `idx` 每次取当前毫秒时间戳（保证递增），两种模式实测都零重复。
+    pub async fn recommend_feed_app(&self, idx: u64, pull: bool) -> Result<RecommendPage> {
         let mut params = BTreeMap::new();
         params.insert("build".to_string(), "8430300".to_string());
         params.insert("c_locale".to_string(), "zh_CN".to_string());
@@ -142,10 +148,9 @@ impl BiliClient {
         params.insert("network".to_string(), "wifi".to_string());
         params.insert("platform".to_string(), "android".to_string());
         params.insert("player_net".to_string(), "1".to_string());
-        // pull=true 只在首次请求（idx == 0）时为 true
         params.insert(
             "pull".to_string(),
-            if idx == 0 { "true".to_string() } else { "false".to_string() },
+            if pull { "true".to_string() } else { "false".to_string() },
         );
         params.insert("qn".to_string(), "32".to_string());
         params.insert("recsys_mode".to_string(), "0".to_string());
@@ -189,10 +194,9 @@ impl BiliClient {
             }
         }
 
-        // App 端接口**不**走 cookie（PiliPlus 里 isApp 分支明确跳过 cookie 管理），
-        // 所以这里不能用 get_with_headers（它会注入 cookie）。
+        // 必须带 Cookie（SESSDATA + buvid3），否则拿不到账号的个性化推荐画像。
         let json = self
-            .get_app(&url, &params, &headers)
+            .get_with_headers(&url, &params, &headers)
             .await?;
 
         let raw_items = json["data"]["items"]

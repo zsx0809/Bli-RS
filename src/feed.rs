@@ -19,8 +19,9 @@
 //
 // 分页与懒加载
 // ------------------------------------------------------------------------------
-// 翻页用 fresh_idx 游标（不是页码）：0=首屏, 然后每次递增。
-// 实测连续用 4 会拿到重复内容，必须把 fresh_idx 往上加。
+// App 端推荐接口的 `idx` 游标是毫秒级时间戳（不是页码 0,1,2），
+// 每次请求取 `max(当前毫秒时间戳, 上次游标+1)` 保证严格递增且唯一。
+// 下拉刷新/首屏传 `pull=true`，滚动到底加载更多传 `pull=false`。
 //
 // 封面懒加载：只下载「可见行 ± 2 行」内的卡片封面。
 // 之前是一次性下 20 张（约 4 秒），改成按需后首屏 4 张并发约 0.5 秒。
@@ -161,8 +162,8 @@ fn pair_rows(items: Vec<VideoItemData>) -> Vec<VideoRowPair> {
 //   只有真正只在 UI 线程访问的东西（比如 MODEL 句柄）才适合 thread_local。
 // ==============================================================================
 
-/// 当前翻页游标。0 表示还没加载过任何一页。
-static FRESH_IDX: std::sync::Mutex<u32> = std::sync::Mutex::new(0);
+/// 上次使用过的毫秒游标（用于保证严格递增）。
+static FRESH_IDX: std::sync::Mutex<u64> = std::sync::Mutex::new(0);
 /// 是否正在加载（首屏或下一页），防止重复触发。**必须进程级**（见上面的说明）。
 static IN_FLIGHT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// 已出现过的 bvid，用于跨页去重
@@ -180,17 +181,23 @@ thread_local! {
 
 use std::sync::atomic::Ordering;
 
-fn idx_load() -> u32 {
+fn next_cursor() -> u64 {
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(1);
     match FRESH_IDX.lock() {
-        Ok(g) => *g,
-        Err(e) => *e.into_inner(),
-    }
-}
-
-fn idx_store(v: u32) {
-    match FRESH_IDX.lock() {
-        Ok(mut g) => *g = v,
-        Err(e) => *e.into_inner() = v,
+        Ok(mut g) => {
+            let next = now_ms.max(*g + 1);
+            *g = next;
+            next
+        }
+        Err(e) => {
+            let mut g = e.into_inner();
+            let next = now_ms.max(*g + 1);
+            *g = next;
+            next
+        }
     }
 }
 
@@ -198,7 +205,7 @@ fn idx_store(v: u32) {
 /// 「首页长什么样」一起清掉，否则冷启动又是白屏）。
 /// 缓存格式版本。换推荐接口（Web → App）时必须递增，
 /// 否则旧缓存会把"热榜内容"当成新推荐继续显示一整天。
-const CACHE_VERSION: u32 = 2;
+const CACHE_VERSION: u32 = 3;
 
 fn cache_file() -> std::path::PathBuf {
     let base = crate::android_window::files_dir()
@@ -291,7 +298,6 @@ pub fn load_feed(window: slint::Weak<AppWindow>, _fresh_idx: u32) {
         ));
 
         // 刷新时不显示骨架屏，也不动已有列表（quiet = true）
-        idx_store(0);
         spawn_page_request(window, Mode::Refresh, /* quiet = */ true);
         return;
     }
@@ -299,7 +305,6 @@ pub fn load_feed(window: slint::Weak<AppWindow>, _fresh_idx: u32) {
     // ---- 2. 无缓存：骨架屏 + 网络 ----
     FEED_GEN.fetch_add(1, Ordering::SeqCst);
     PENDING_REFRESH.store(false, Ordering::SeqCst);
-    idx_store(0);
     if let Ok(mut g) = SEEN_BVIDS.lock() {
         g.get_or_insert_with(HashSet::new).clear();
     }
@@ -346,11 +351,10 @@ fn do_refresh_now(window: slint::Weak<AppWindow>) {
     FEED_GEN.fetch_add(1, Ordering::SeqCst);
     CACHE_PRISTINE.with(|c| c.set(false));
 
-    // 刷新是新会话，游标从 0 开始，去重表清空（合并 Prepend 时还会再与屏幕上已有 bvid 去重）
+    // 刷新是新会话，清空去重表（合并 Prepend 时还会再与屏幕上已有 bvid 去重）
     if let Ok(mut g) = SEEN_BVIDS.lock() {
         g.get_or_insert_with(HashSet::new).clear();
     }
-    idx_store(0);
 
     let weak = window.clone();
     let _ = window.upgrade_in_event_loop(|w| {
@@ -369,7 +373,7 @@ pub fn load_more(window: slint::Weak<AppWindow>) {
         crate::mxprobe::log_public("[Feed] load_more() 被忽略：已有请求在飞");
         return;
     }
-    crate::mxprobe::log_public(&format!("[Feed] load_more() 发起，游标 {}", idx_load()));
+    crate::mxprobe::log_public("[Feed] load_more() 发起");
 
     let _ = window.upgrade_in_event_loop(|w| {
         w.set_loading_more(true);
@@ -404,33 +408,29 @@ fn spawn_page_request(weak: slint::Weak<AppWindow>, mode: Mode, quiet: bool) {
         return;
     }
 
-    let fresh_idx = idx_load();
+    // App 推荐游标：毫秒时间戳；下拉/首屏 pull=true，加载更多 pull=false
+    let pull = matches!(mode, Mode::Replace | Mode::Prepend | Mode::Refresh);
+    let cursor = next_cursor();
     let req_gen = FEED_GEN.load(Ordering::SeqCst);
 
     std::thread::spawn(move || {
 
-        // ★ 用 **Web 端** 推荐接口。
+        // ★ 用 **App 端** 推荐接口（/x/v2/feed/index）。
         //
-        // 这里走过一次弯路，记下来免得再犯：
-        //   先按"PiliPlus 默认 RcmdSource.app"去接 App 端
-        //   /x/v2/feed/index，还照着补了 appsign、x-bili-mid、
-        //   x-bili-aurora-eid。结果是内容仍然泛化（英语听力、字幕组片段），
-        //   和账号的实际兴趣无关。
-        //
-        //   同一时刻对比 Web 端 /x/web-interface/wbi/index/top/feed/rcmd
-        //   （带登录 cookie + 同一个 buvid），返回的是 DeepSeek、
-        //   AI 音乐、县城创作这类真正跟着账号历史走的内容。
-        //
-        //   原因推测：Web 端推荐接口直接读网页端的观看历史与兴趣标签，
-        //   而 App 端接口另有一套推荐链路，对第三方客户端的鉴权等级
-        //   更低，拿不到同等质量的画像。
-        //
-        //   PiliPlus 的 appRcmd 开关默认确实是 true，但用户实际看到
-        //   哪一档取决于他自己切过什么 —— 不能拿默认值当结论。
+        // 历史弯路复盘（实测验证，勿再改回 Web 端）：
+        //   Web 端 /x/web-interface/wbi/index/top/feed/rcmd 对本账号返回
+        //   `track_id` 为空的公共兜底热门池（平均播放 30~100 万，几批视频
+        //   反复洗牌，track_id 为空正是非个性化推荐的铁证）。
+        //   早年 App 端之所以泛化（英语听力/字幕组片段），是因为：
+        //     ① 没带登录 Cookie（只传 x-bili-mid 服务端不认账号画像）；
+        //     ② 把 `idx` 当页码传 0,1,2（实际是毫秒时间戳游标，传 0,1,2
+        //        等于 1970 年的时间戳，服务端退回泛化池）。
+        //   修好这两点并实测：内容精准贴合账号兴趣、播放量自然分布、
+        //   连续刷新与翻页零重叠。
         let result = crate::block_on(async {
             let client = crate::client().ok_or_else(|| "初始化网络失败".to_string())?;
             client
-                .recommend_feed(fresh_idx, 20)
+                .recommend_feed_app(cursor, pull)
                 .await
                 .map_err(|e| e.to_string())
         });
@@ -446,7 +446,7 @@ fn spawn_page_request(weak: slint::Weak<AppWindow>, mode: Mode, quiet: bool) {
                 let count = page.raw_count;
                 if page.filtered_out > 0 {
                     crate::mxprobe::log_public(&format!(
-                        "[Feed] fresh_idx={fresh_idx} 原始 {count} 条，过滤掉 {} 条，保留 {} 条",
+                        "[Feed] cursor={cursor} pull={pull} 原始 {count} 条，过滤掉 {} 条，保留 {} 条",
                         page.filtered_out,
                         page.items.len()
                     ));
@@ -477,9 +477,6 @@ fn spawn_page_request(weak: slint::Weak<AppWindow>, mode: Mode, quiet: bool) {
                         }
                     }
                 }
-
-                // 游标递增（0,1,2,3…）
-                idx_store(fresh_idx + 1);
 
                 let raws: Vec<RawItem> = fresh.iter().map(to_raw).collect();
 
